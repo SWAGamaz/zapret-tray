@@ -1,0 +1,14 @@
+# Build outputs & legacy .NET prototype
+/src/
+bin/
+obj/
+dist/
+target/
+ZapretTray*.exe
+
+# Downloaded Flowseal core & local portable config
+core/
+config.json
+dns-backup.json
+*.bak
+*.new
