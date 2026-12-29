@@ -186,7 +186,7 @@ impl GitHubUpdater {
         engine: &ZapretEngine,
         mut on_progress: impl FnMut(u8, &str),
     ) -> (bool, String) {
-        on_progress(0, "Запрос последнего релиза с GitHub…");
+        on_progress(0, "Проверка обновлений…");
         let check = self.check_core_update(&config.core_git_hub_repo);
         let Some(url) = check.asset_url.as_deref() else {
             return (false, check.message);
@@ -234,7 +234,7 @@ impl GitHubUpdater {
                 check.expected_sha256.as_deref(),
             )?;
 
-            on_progress(80, "Распаковка ядра zapret2…");
+            on_progress(80, "Распаковка обновления…");
             extract_zip(&temp_zip, &staging_dir)?;
 
             let root = locate_extracted_root(&staging_dir);
@@ -293,8 +293,8 @@ impl GitHubUpdater {
                 *g = (None, None);
             }
 
-            on_progress(100, &format!("Установлено ядро Flowseal {tag_label}"));
-            Ok(format!("Ядро Flowseal {tag_label} установлено (SHA-256 OK)."))
+            on_progress(100, "Обновление установлено");
+            Ok(format!("Версия {APP_VERSION} · актуальна"))
         })();
 
         let _ = fs::remove_file(&temp_zip);
@@ -332,12 +332,14 @@ impl GitHubUpdater {
                 rel.local_version = APP_VERSION.to_string();
                 rel.update_available = avail;
                 rel.message = if avail {
-                    format!(
-                        "Доступна версия ZapretTray {}",
-                        rel.latest_version.as_deref().unwrap_or("")
-                    )
+                    let clean = rel
+                        .latest_version
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim_start_matches(['v', 'V']);
+                    format!("Доступна версия {clean}")
                 } else {
-                    format!("ZapretTray {APP_VERSION} актуален")
+                    format!("Версия {APP_VERSION} · актуальна")
                 };
                 rel
             }
@@ -371,7 +373,7 @@ impl GitHubUpdater {
         let staged = current_exe.with_extension("exe.new");
         let helper = std::env::temp_dir().join(format!("zapret_upd_{}.cmd", unique_nonce()));
 
-        on_progress(10, "Загрузка нового ZapretTray.exe…");
+        on_progress(10, "Загрузка обновления…");
         if let Err(e) = download_file_with_proxy_fallback(url, &staged, release.expected_size, |done, total| {
             if total > 0 {
                 let pct = (10 + (done.saturating_mul(80) / total).min(80)) as u8;
@@ -734,15 +736,15 @@ fn locate_extracted_root(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
-fn format_core_msg(installed: bool, avail: bool, local: &str, latest: Option<&str>) -> String {
-    let latest_s = latest.unwrap_or("");
+fn format_core_msg(installed: bool, avail: bool, _local: &str, latest: Option<&str>) -> String {
+    let latest_s = latest.unwrap_or("").trim_start_matches(['v', 'V']);
     if !installed {
-        return format!("Готово к установке: Flowseal {latest_s}");
+        return "Требуется загрузка файлов".to_string();
     }
     if avail {
-        format!("Доступно обновление: {local} → {latest_s}")
+        format!("Доступно обновление {latest_s}")
     } else {
-        format!("Ядро актуально ({local})")
+        format!("Версия {APP_VERSION} · актуальна")
     }
 }
 

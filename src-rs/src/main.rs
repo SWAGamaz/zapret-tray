@@ -266,6 +266,9 @@ fn run_cli_self_test() {
     assert!(ok2, "GitHub in-place upgrade failed: {msg2}");
     assert!(after_upgrade.contains("my-custom-domain.example"), "User domains lost on upgrade");
 
+    let chk_app = upd.check_app_update("SWAGamaz/zapret-tray");
+    assert!(chk_app.success && chk_app.asset_url.is_some(), "App update check failed: {}", chk_app.message);
+
     let diags = diagnostics::run_all(&core_dir);
     assert!(diags.len() >= 8);
 

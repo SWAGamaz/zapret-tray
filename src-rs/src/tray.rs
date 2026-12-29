@@ -45,7 +45,7 @@ pub enum TrayEvent {
     HideWindow,
     ToggleBypass,
     AutoPick,
-    UpdateCore,
+    CheckUpdates,
     SystemResume,
     Exit,
 }
@@ -340,7 +340,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayThreadState) {
         },
     );
     add(MF_STRING, ID_AUTOPICK, "Подобрать стратегию…");
-    add(MF_STRING, ID_UPDATE_CORE, "Обновить ядро с GitHub");
+    add(MF_STRING, ID_UPDATE_CORE, "Проверить обновления");
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     add(MF_STRING, ID_OPEN, "Открыть панель");
     add(MF_STRING, ID_EXIT, "Выход (выгрузить WinDivert)");
@@ -363,7 +363,7 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayThreadState) {
     match cmd {
         ID_TOGGLE => state.emit(TrayEvent::ToggleBypass),
         ID_AUTOPICK => state.request_show_window(TrayEvent::AutoPick),
-        ID_UPDATE_CORE => state.request_show_window(TrayEvent::UpdateCore),
+        ID_UPDATE_CORE => state.request_show_window(TrayEvent::CheckUpdates),
         ID_OPEN => state.request_show_window(TrayEvent::ShowWindow),
         ID_EXIT => state.emit(TrayEvent::Exit),
         _ => {}

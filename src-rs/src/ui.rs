@@ -19,7 +19,7 @@ use crate::lists::ListManager;
 use crate::strategy::{self, StrategyInfo};
 use crate::tester;
 use crate::tray::{TrayEvent, TrayHandle};
-use crate::updater::{GitHubUpdater, ReleaseCheckResult};
+use crate::updater::{self, GitHubUpdater, ReleaseCheckResult};
 use crate::winutil::{
     copy_to_clipboard, find_current_thread_window_by_title, get_work_area, hide_window_sync,
     monotonic_ms, open_notepad_and_select_hosts, open_with_shell, show_and_focus_window,
@@ -80,8 +80,11 @@ enum BgMessage {
     ProbeFinished(String),
     AutoPickProgress(String, usize, usize),
     AutoPickFinished(Option<String>, String),
-    CoreCheckFinished(ReleaseCheckResult, bool),
-    AppCheckFinished(ReleaseCheckResult),
+    UpdatesChecked {
+        core_res: ReleaseCheckResult,
+        app_res: Option<ReleaseCheckResult>,
+        silent: bool,
+    },
     UpdateProgress(u8, String),
     CoreInstallFinished(bool, String, bool),
     AppSelfUpdateStarted(bool, String),
@@ -124,6 +127,8 @@ pub struct ZapretApp {
     probe_text: String,
 
     is_updating: bool,
+    is_checking_updates: bool,
+    last_update_check_at: Instant,
     update_pct: u8,
     update_status: String,
     available_core_ver: Option<String>,
@@ -274,7 +279,7 @@ impl ZapretApp {
         let probe_text = if strategies.is_empty() {
             "Нажмите «Скачать» ниже".to_string()
         } else {
-            format!("{} стратегий · Flowseal {}", strategies.len(), core_version)
+            format!("{} стратегии · готово", strategies.len())
         };
 
         let mut app = Self {
@@ -309,8 +314,10 @@ impl ZapretApp {
             is_probing: false,
             probe_text,
             is_updating: false,
+            is_checking_updates: false,
+            last_update_check_at: Instant::now(),
             update_pct: 0,
-            update_status: "Flowseal/zapret-discord-youtube".to_string(),
+            update_status: format!("Версия {} · актуальна", updater::APP_VERSION),
             available_core_ver: None,
             pending_app_update: None,
             core_version,
@@ -333,6 +340,20 @@ impl ZapretApp {
                 "active" => {
                     app.preview_force_active = true;
                     app.probe_text = "Discord 3/3 · YouTube 2/2 · 84 ms".to_string();
+                }
+                "update" => {
+                    app.pending_app_update = Some(ReleaseCheckResult {
+                        success: true,
+                        local_version: updater::APP_VERSION.to_string(),
+                        latest_version: Some("v2.0.3".to_string()),
+                        update_available: true,
+                        asset_url: Some("https://example.invalid/ZapretTray.exe".to_string()),
+                        asset_name: Some("ZapretTray.exe".to_string()),
+                        expected_size: 0,
+                        expected_sha256: None,
+                        message: "Доступна версия 2.0.3".to_string(),
+                    });
+                    app.update_status = "Доступна версия 2.0.3".to_string();
                 }
                 "settings" => app.tab = ActiveTab::Settings,
                 "diag" => {
@@ -543,11 +564,13 @@ impl ZapretApp {
     }
 
     fn spawn_github_check(&mut self, ctx: &egui::Context, silent: bool) {
-        if self.is_updating {
+        if self.is_updating || self.is_checking_updates {
             return;
         }
+        self.is_checking_updates = true;
+        self.last_update_check_at = Instant::now();
         if !silent {
-            self.update_status = "Проверка последнего релиза на GitHub…".to_string();
+            self.update_status = "Проверка обновлений…".to_string();
         }
         let upd = self.updater.clone();
         let core_repo = self.config.core_git_hub_repo.clone();
@@ -556,14 +579,27 @@ impl ZapretApp {
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
-            let res = upd.check_core_update(&core_repo);
-            let _ = tx.send(BgMessage::CoreCheckFinished(res, silent));
-            if !app_repo.trim().is_empty() {
-                let app_res = upd.check_app_update(&app_repo);
-                let _ = tx.send(BgMessage::AppCheckFinished(app_res));
-            }
+            let app_res = if !app_repo.trim().is_empty() {
+                Some(upd.check_app_update(&app_repo))
+            } else {
+                None
+            };
+            let core_res = upd.check_core_update(&core_repo);
+            let _ = tx.send(BgMessage::UpdatesChecked {
+                core_res,
+                app_res,
+                silent,
+            });
             ctx.request_repaint();
         });
+    }
+
+    fn spawn_apply_update(&mut self, ctx: &egui::Context) {
+        if self.pending_app_update.is_some() {
+            self.spawn_app_self_update(ctx);
+        } else {
+            self.spawn_core_update(ctx);
+        }
     }
 
     fn spawn_core_update(&mut self, ctx: &egui::Context) {
@@ -573,7 +609,7 @@ impl ZapretApp {
         self.tab = ActiveTab::Main;
         self.is_updating = true;
         self.update_pct = 0;
-        self.update_status = "Подключение к GitHub…".to_string();
+        self.update_status = "Загрузка обновления…".to_string();
 
         let was_running = self.engine.snapshot().state == EngineState::Running;
         let upd = self.updater.clone();
@@ -602,7 +638,7 @@ impl ZapretApp {
         self.tab = ActiveTab::Main;
         self.is_updating = true;
         self.update_pct = 10;
-        self.update_status = "Загрузка нового ZapretTray.exe…".to_string();
+        self.update_status = "Загрузка обновления…".to_string();
 
         let upd = self.updater.clone();
         let eng = self.engine.clone();
@@ -662,9 +698,14 @@ impl ZapretApp {
                     self.show_window(ctx);
                     self.start_or_stop_auto_pick(ctx);
                 }
-                TrayEvent::UpdateCore => {
+                TrayEvent::CheckUpdates => {
                     self.show_window(ctx);
-                    self.spawn_core_update(ctx);
+                    if self.pending_app_update.is_some() || self.available_core_ver.is_some() {
+                        self.tab = ActiveTab::Main;
+                    } else {
+                        self.tab = ActiveTab::Settings;
+                        self.spawn_github_check(ctx, false);
+                    }
                 }
                 _ => {}
             }
@@ -706,21 +747,47 @@ impl ZapretApp {
                         self.save_config();
                     }
                 }
-                BgMessage::CoreCheckFinished(res, silent) => {
-                    if res.success {
-                        self.update_status = res.message.clone();
-                        self.available_core_ver = if res.update_available {
-                            res.latest_version.clone()
-                        } else {
-                            None
-                        };
-                    } else if !silent {
-                        self.update_status = res.message;
+                BgMessage::UpdatesChecked {
+                    core_res,
+                    app_res,
+                    silent,
+                } => {
+                    self.is_checking_updates = false;
+                    let app_ok = app_res.as_ref().is_some_and(|r| r.success);
+                    if let Some(app_upd) = app_res.filter(|r| r.success && r.update_available) {
+                        let clean = app_upd
+                            .latest_version
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim_start_matches(['v', 'V']);
+                        self.update_status = format!("Доступна версия {clean}");
+                        self.pending_app_update = Some(app_upd);
+                    } else {
+                        self.pending_app_update = None;
                     }
-                }
-                BgMessage::AppCheckFinished(res) => {
-                    if res.success && res.update_available {
-                        self.pending_app_update = Some(res);
+
+                    if core_res.success && core_res.update_available {
+                        self.available_core_ver = core_res.latest_version.clone();
+                        if self.pending_app_update.is_none() {
+                            let clean = core_res
+                                .latest_version
+                                .as_deref()
+                                .unwrap_or("")
+                                .trim_start_matches(['v', 'V']);
+                            self.update_status = format!("Доступно обновление {clean}");
+                        }
+                    } else {
+                        if core_res.success {
+                            self.available_core_ver = None;
+                        }
+                        if self.pending_app_update.is_none() {
+                            if app_ok || core_res.success {
+                                self.update_status =
+                                    format!("Версия {} · актуальна", updater::APP_VERSION);
+                            } else if !silent {
+                                self.update_status = "Не удалось проверить обновления".to_string();
+                            }
+                        }
                     }
                 }
                 BgMessage::UpdateProgress(pct, st) => {
@@ -753,11 +820,7 @@ impl ZapretApp {
                                 self.save_config();
                             }
                         }
-                        self.probe_text = format!(
-                            "{} стратегий · Flowseal {}",
-                            self.strategies.len(),
-                            self.core_version
-                        );
+                        self.probe_text = format!("{} стратегии · готово", self.strategies.len());
                         if was_running {
                             self.spawn_start_selected(ctx);
                         }
@@ -824,6 +887,16 @@ impl eframe::App for ZapretApp {
         }
 
         self.drain_events(ctx);
+
+        // Periodic silent update re-check every 6 hours when enabled
+        if self.preview.is_none()
+            && self.config.check_updates_on_startup
+            && !self.is_updating
+            && !self.is_checking_updates
+            && self.last_update_check_at.elapsed() >= Duration::from_secs(6 * 3600)
+        {
+            self.spawn_github_check(ctx, true);
+        }
 
         if self.pending_startup_hide > 0 {
             self.pending_startup_hide -= 1;
@@ -990,7 +1063,7 @@ impl ZapretApp {
             );
             ui.add_space(2.0);
             let ver_tag = if self.core_installed {
-                self.core_version.as_str()
+                updater::APP_VERSION
             } else {
                 "setup"
             };
@@ -1261,14 +1334,27 @@ impl ZapretApp {
         let (foot_border, foot_text, foot_color, action_btn) = if !self.core_installed {
             (
                 srgba(0xF5, 0x9E, 0x0B, 0x45),
-                "Ядро Flowseal не установлено".to_string(),
+                "Требуется загрузка файлов".to_string(),
                 TEXT_PRIMARY,
                 Some("Скачать"),
             )
-        } else if let Some(ver) = &self.available_core_ver {
+        } else if let Some(app_upd) = &self.pending_app_update {
+            let ver = app_upd
+                .latest_version
+                .as_deref()
+                .unwrap_or("")
+                .trim_start_matches(['v', 'V']);
             (
                 BORDER_STRONG,
-                format!("Доступно ядро Flowseal {ver}"),
+                format!("Доступна новая версия {ver}"),
+                TEXT_PRIMARY,
+                Some("Обновить"),
+            )
+        } else if let Some(ver) = &self.available_core_ver {
+            let clean = ver.trim_start_matches(['v', 'V']);
+            (
+                BORDER_STRONG,
+                format!("Доступно обновление {clean}"),
                 TEXT_PRIMARY,
                 Some("Обновить"),
             )
@@ -1303,19 +1389,30 @@ impl ZapretApp {
         let foot_inner = foot_rect.shrink2(Vec2::new(12.0, 0.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(foot_inner), |ui| {
             ui.horizontal_centered(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(foot_text)
-                            .color(foot_color)
-                            .font(regular(11.5)),
-                    )
-                    .truncate(),
+                let text_w = if action_btn.is_some() {
+                    (foot_inner.width() - 90.0).max(100.0)
+                } else {
+                    foot_inner.width()
+                };
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_w, foot_inner.height()),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(foot_text)
+                                    .color(foot_color)
+                                    .font(regular(11.5)),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
                 if let Some(btn_label) = action_btn {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(!self.is_updating, |ui| {
-                            if primary_pill_button(ui, btn_label, Vec2::new(80.0, 24.0), 11.0).clicked() {
-                                self.spawn_core_update(ctx);
+                            if primary_pill_button(ui, btn_label, Vec2::new(82.0, 24.0), 11.0).clicked() {
+                                self.spawn_apply_update(ctx);
                             }
                         });
                     });
@@ -1485,53 +1582,46 @@ impl ZapretApp {
                     });
 
                     hairline_divider(ui, row_w);
-                    section_label(ui, "Обновление через GitHub");
+                    section_label(ui, "Обновления");
 
                     if toggle_row(
                         ui,
                         row_w,
-                        &format!("Ядро Flowseal · {}", self.core_version),
+                        "Проверять обновления",
                         Some(&self.update_status.clone()),
                         &mut self.config.check_updates_on_startup,
                     ) {
                         self.save_config();
                     }
 
-                    let bw2 = (row_w - 6.0) / 2.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.add_enabled_ui(!self.is_updating, |ui| {
-                            if dark_pill_button(ui, "Проверить", Vec2::new(bw2, 28.0), 11.0).clicked() {
+                    let has_update = !self.core_installed
+                        || self.pending_app_update.is_some()
+                        || self.available_core_ver.is_some();
+
+                    ui.add_enabled_ui(!self.is_updating && !self.is_checking_updates, |ui| {
+                        if has_update {
+                            let bw2 = (row_w - 6.0) / 2.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if dark_pill_button(ui, "Проверить", Vec2::new(bw2, 28.0), 11.0).clicked() {
+                                    self.spawn_github_check(ctx, false);
+                                }
+                                let action_lbl = if !self.core_installed { "Скачать" } else { "Обновить" };
+                                if primary_pill_button(ui, action_lbl, Vec2::new(bw2, 28.0), 11.0).clicked() {
+                                    self.spawn_apply_update(ctx);
+                                }
+                            });
+                        } else {
+                            let check_lbl = if self.is_checking_updates {
+                                "Проверка…"
+                            } else {
+                                "Проверить обновления"
+                            };
+                            if dark_pill_button(ui, check_lbl, Vec2::new(row_w, 28.0), 11.0).clicked() {
                                 self.spawn_github_check(ctx, false);
                             }
-                            let label = if !self.core_installed {
-                                "Скачать ядро".to_string()
-                            } else if let Some(v) = &self.available_core_ver {
-                                format!("Обновить ({v})")
-                            } else {
-                                "Обновить ядро".to_string()
-                            };
-                            let resp = if self.available_core_ver.is_some() || !self.core_installed {
-                                primary_pill_button(ui, &label, Vec2::new(bw2, 28.0), 11.0)
-                            } else {
-                                dark_pill_button(ui, &label, Vec2::new(bw2, 28.0), 11.0)
-                            };
-                            if resp.clicked() {
-                                self.spawn_core_update(ctx);
-                            }
-                        });
-                    });
-
-                    if let Some(app_upd) = self.pending_app_update.clone() {
-                        ui.add_space(6.0);
-                        let lbl = format!(
-                            "Обновить ZapretTray.exe → {}",
-                            app_upd.latest_version.as_deref().unwrap_or("")
-                        );
-                        if primary_pill_button(ui, &lbl, Vec2::new(row_w, 28.0), 11.0).clicked() {
-                            self.spawn_app_self_update(ctx);
                         }
-                    }
+                    });
                     ui.add_space(4.0);
                 });
         });
