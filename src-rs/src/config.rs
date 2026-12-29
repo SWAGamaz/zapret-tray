@@ -1,6 +1,46 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct StrategyScore {
+    pub passed: u8,
+    pub total: u8,
+    pub discord_ok: u8,
+    pub youtube_ok: u8,
+    pub game_cf_ok: u8,
+    pub latency_ms: u64,
+}
+
+impl StrategyScore {
+    pub fn is_full_pass(&self) -> bool {
+        self.total > 0 && self.passed >= self.total
+    }
+
+    pub fn is_partial_pass(&self) -> bool {
+        self.passed >= 5 && self.passed < self.total
+    }
+
+    pub fn rank_key(&self) -> (u8, u8, u8, u8, std::cmp::Reverse<u64>) {
+        (
+            self.passed,
+            self.game_cf_ok,
+            self.discord_ok,
+            self.youtube_ok,
+            std::cmp::Reverse(if self.latency_ms == 0 { u64::MAX } else { self.latency_ms }),
+        )
+    }
+
+    pub fn compact_label(&self) -> String {
+        if self.latency_ms > 0 && self.passed >= 5 {
+            format!("{}/{} · {}ms", self.passed, self.total, self.latency_ms)
+        } else {
+            format!("{}/{}", self.passed, self.total)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GameFilterMode {
@@ -111,6 +151,7 @@ pub struct AppConfig {
     pub core_git_hub_repo: String,
     pub app_git_hub_repo: String,
     pub check_updates_on_startup: bool,
+    pub strategy_scores: BTreeMap<String, StrategyScore>,
 }
 
 impl Default for AppConfig {
@@ -130,6 +171,7 @@ impl Default for AppConfig {
             core_git_hub_repo: "Flowseal/zapret-discord-youtube".to_string(),
             app_git_hub_repo: "SWAGamaz/zapret-tray".to_string(),
             check_updates_on_startup: true,
+            strategy_scores: BTreeMap::new(),
         }
     }
 }

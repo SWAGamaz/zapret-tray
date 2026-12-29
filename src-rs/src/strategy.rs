@@ -4,11 +4,23 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{AppConfig, GameFilterMode, YoutubeWsMode};
 
+pub const AUTO_MIX_NAME: &str = "general (AUTO-MIX)";
+
 #[derive(Debug, Clone)]
 pub struct StrategyInfo {
     pub name: String,
     pub file_path: PathBuf,
     pub display_name: String,
+}
+
+pub fn is_not_recommended_strategy(bat_path: &Path) -> bool {
+    fs::read_to_string(bat_path)
+        .map(|c| {
+            c.lines()
+                .take(8)
+                .any(|l| l.to_ascii_uppercase().contains("NOT RECOMMENDED"))
+        })
+        .unwrap_or(false)
 }
 
 pub fn discover_strategies(core_dir: &Path) -> Vec<StrategyInfo> {
@@ -30,7 +42,9 @@ pub fn discover_strategies(core_dir: &Path) -> Vec<StrategyInfo> {
             if stem.to_ascii_lowercase().starts_with("service") {
                 return None;
             }
-            let display = if stem.eq_ignore_ascii_case("general") {
+            let display = if stem.eq_ignore_ascii_case(AUTO_MIX_NAME) {
+                "Авто-микс (YouTube + Сеть)".to_string()
+            } else if stem.eq_ignore_ascii_case("general") {
                 "general (базовая)".to_string()
             } else {
                 stem.clone()
@@ -313,4 +327,260 @@ fn natural_sort_key(name: &str) -> String {
         out.push_str(&digits);
     }
     out
+}
+
+/// Removes previously generated hybrid Auto-Mix file when a single native strategy works cleanly.
+pub fn remove_auto_mix(core_dir: &Path) {
+    let p = core_dir.join(format!("{AUTO_MIX_NAME}.bat"));
+    let _ = fs::remove_file(p);
+}
+
+struct ParsedBat {
+    preamble: Vec<String>,
+    start_line: String,
+    header_flags: Vec<String>,
+    blobs: Vec<(String, String)>,
+    templates: Vec<Vec<String>>,
+    has_yt_ws_profile: bool,
+    profiles: Vec<(String, Vec<String>)>,
+}
+
+fn parse_flowseal_bat(content: &str) -> Result<ParsedBat, String> {
+    let mut preamble = Vec::new();
+    let mut start_line = String::new();
+    let mut cmd_lines: Vec<String> = Vec::new();
+    let mut in_cmd = false;
+
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        if !in_cmd {
+            if trimmed.len() >= 6
+                && trimmed[..6].eq_ignore_ascii_case("start ")
+                && trimmed.to_ascii_lowercase().contains("winws")
+            {
+                in_cmd = true;
+                start_line = trimmed.trim_end_matches('^').trim().to_string();
+            } else {
+                preamble.push(raw.trim_end_matches('\r').to_string());
+            }
+        } else {
+            let continues = trimmed.ends_with('^');
+            let clean = trimmed.trim_end_matches('^').trim().to_string();
+            if !clean.is_empty() {
+                cmd_lines.push(clean);
+            }
+            if !continues && !trimmed.is_empty() {
+                break;
+            }
+        }
+    }
+
+    if start_line.is_empty() || cmd_lines.is_empty() {
+        return Err("Нестандартный формат .bat стратегии".to_string());
+    }
+
+    let mut header_flags = Vec::new();
+    let mut blobs = Vec::new();
+    let mut templates: Vec<Vec<String>> = Vec::new();
+    let mut has_yt_ws_profile = false;
+    let mut profiles: Vec<(String, Vec<String>)> = Vec::new();
+
+    let mut cur_block: Vec<String> = Vec::new();
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    for line in cmd_lines {
+        if line.eq_ignore_ascii_case("--new") {
+            if !cur_block.is_empty() {
+                blocks.push(std::mem::take(&mut cur_block));
+            }
+        } else {
+            cur_block.push(line);
+        }
+    }
+    if !cur_block.is_empty() {
+        blocks.push(cur_block);
+    }
+
+    for block in blocks {
+        let mut is_template = false;
+        let mut profile_name: Option<String> = None;
+        let mut filtered = Vec::new();
+
+        for line in block {
+            let lc = line.to_ascii_lowercase();
+            if lc.starts_with("--blob=") {
+                if let Some((k, v)) = line["--blob=".len()..].split_once(':') {
+                    blobs.push((k.trim().to_string(), v.trim().to_string()));
+                }
+                continue;
+            }
+            if lc.starts_with("--lua-init=") || lc.starts_with("--ipcache-") {
+                header_flags.push(line);
+                continue;
+            }
+            if lc.starts_with("--template=") {
+                is_template = true;
+            }
+            if lc.starts_with("%youtubewsprofile%") {
+                has_yt_ws_profile = true;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("--name=") {
+                profile_name = Some(rest.trim_matches('"').to_string());
+            }
+            filtered.push(line);
+        }
+
+        if filtered.is_empty() {
+            continue;
+        }
+        if is_template {
+            templates.push(filtered);
+        } else if let Some(name) = profile_name {
+            profiles.push((name, filtered));
+        } else {
+            profiles.push(("Profile".to_string(), filtered));
+        }
+    }
+
+    Ok(ParsedBat {
+        preamble,
+        start_line,
+        header_flags,
+        blobs,
+        templates,
+        has_yt_ws_profile,
+        profiles,
+    })
+}
+
+fn is_youtube_profile_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Youtube") || name.eq_ignore_ascii_case("Googlevideo")
+}
+
+/// Synthesizes a single valid Flowseal v2.0.0 strategy (`general (AUTO-MIX).bat`) by combining:
+/// - YouTube / Googlevideo profiles from `yt_src` (with namespaced blobs to avoid collisions)
+/// - Discord / Cloudflare / EOS / WARDOGS / GameFilter profiles from `net_src`
+pub fn synthesize_auto_mix(
+    core_dir: &Path,
+    yt_src: &StrategyInfo,
+    net_src: &StrategyInfo,
+) -> Result<StrategyInfo, String> {
+    let yt_raw = fs::read_to_string(&yt_src.file_path).map_err(|e| e.to_string())?;
+    let net_raw = fs::read_to_string(&net_src.file_path).map_err(|e| e.to_string())?;
+    let yt_parsed = parse_flowseal_bat(&yt_raw)?;
+    let net_parsed = parse_flowseal_bat(&net_raw)?;
+
+    let mut yt_blocks: Vec<Vec<String>> = yt_parsed
+        .profiles
+        .iter()
+        .filter(|(name, _)| is_youtube_profile_name(name))
+        .map(|(_, lines)| lines.clone())
+        .collect();
+    if yt_blocks.is_empty() {
+        return Err("В выбранной стратегии нет выделенного профиля Youtube".to_string());
+    }
+
+    // Namespace any custom --blob=<name>:<val> from yt_src to yt_<name> so there is never a clash
+    let mut merged_blobs = net_parsed.blobs.clone();
+    for (k, v) in &yt_parsed.blobs {
+        let new_k = format!("yt_{k}");
+        if !merged_blobs.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(&new_k)) {
+            merged_blobs.push((new_k.clone(), v.clone()));
+        }
+        for block in &mut yt_blocks {
+            for line in block.iter_mut() {
+                *line = line.replace(&format!("blob={k}:"), &format!("blob={new_k}:"));
+                *line = line.replace(&format!("blob={k} "), &format!("blob={new_k} "));
+                if line.ends_with(&format!("blob={k}")) {
+                    let prefix_len = line.len() - k.len();
+                    line.truncate(prefix_len);
+                    line.push_str(&new_k);
+                }
+                *line = line.replace(
+                    &format!("seqovl_pattern={k}:"),
+                    &format!("seqovl_pattern={new_k}:"),
+                );
+                if line.ends_with(&format!("seqovl_pattern={k}")) {
+                    let prefix_len = line.len() - k.len();
+                    line.truncate(prefix_len);
+                    line.push_str(&new_k);
+                }
+            }
+        }
+    }
+
+    // Combine net_src profiles, replacing its Youtube/Googlevideo section in-place with yt_blocks
+    let mut final_profiles: Vec<Vec<String>> = Vec::new();
+    let mut yt_inserted = false;
+    for (name, lines) in &net_parsed.profiles {
+        if is_youtube_profile_name(name) {
+            if !yt_inserted {
+                final_profiles.extend(yt_blocks.iter().cloned());
+                yt_inserted = true;
+            }
+        } else {
+            final_profiles.push(lines.clone());
+        }
+    }
+    if !yt_inserted {
+        final_profiles.extend(yt_blocks);
+    }
+
+    let mut cmd_lines: Vec<String> = Vec::new();
+    cmd_lines.push(net_parsed.start_line.clone());
+    for (k, v) in &merged_blobs {
+        cmd_lines.push(format!("--blob={k}:{v}"));
+    }
+    for flag in &net_parsed.header_flags {
+        cmd_lines.push(flag.clone());
+    }
+    for tpl in &net_parsed.templates {
+        cmd_lines.extend(tpl.iter().cloned());
+        cmd_lines.push("--new".to_string());
+    }
+    if net_parsed.has_yt_ws_profile {
+        cmd_lines.push("%YoutubeWSProfile%".to_string());
+    }
+    for (idx, prof) in final_profiles.iter().enumerate() {
+        cmd_lines.extend(prof.iter().cloned());
+        if idx + 1 < final_profiles.len() {
+            cmd_lines.push("--new".to_string());
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("@echo off\r\n");
+    out.push_str("chcp 65001 > nul\r\n");
+    out.push_str(&format!(
+        ":: AUTO-MIX: YouTube={} + Net/Games={}\r\n",
+        yt_src.name, net_src.name
+    ));
+    for line in &net_parsed.preamble {
+        let lc = line.trim().to_ascii_lowercase();
+        if lc.starts_with("@echo off") || lc.starts_with("chcp ") || lc.starts_with(":: auto-mix") {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+
+    let last_idx = cmd_lines.len().saturating_sub(1);
+    for (i, line) in cmd_lines.iter().enumerate() {
+        out.push_str(line);
+        if i < last_idx {
+            out.push_str(" ^\r\n");
+        } else {
+            out.push_str("\r\n");
+        }
+    }
+
+    let out_path = core_dir.join(format!("{AUTO_MIX_NAME}.bat"));
+    fs::write(&out_path, out.as_bytes())
+        .map_err(|e| format!("Не удалось записать Авто-микс: {e}"))?;
+
+    Ok(StrategyInfo {
+        name: AUTO_MIX_NAME.to_string(),
+        file_path: out_path,
+        display_name: "Авто-микс (YouTube + Сеть)".to_string(),
+    })
 }

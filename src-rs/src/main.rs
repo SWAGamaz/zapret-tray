@@ -226,6 +226,20 @@ fn run_cli_self_test() {
         }
     }
 
+    // Verify dynamic hybrid Auto-Mix synthesis (including conflicting zero4 blob names!)
+    let s_alt13 = strategies.iter().find(|s| s.name == "general (ALT13)").expect("ALT13");
+    let s_alt4 = strategies.iter().find(|s| s.name == "general (ALT4)").expect("ALT4");
+    let s_fta3 = strategies.iter().find(|s| s.name == "general (FAKE TLS AUTO ALT3)").expect("FTA3");
+    let s_alt11 = strategies.iter().find(|s| s.name == "general (ALT11)").expect("ALT11");
+    for (yt_s, net_s) in [(s_alt13, s_alt4), (s_fta3, s_alt11)] {
+        let mix = strategy::synthesize_auto_mix(&core_dir, yt_s, net_s).expect("synthesize auto-mix");
+        let cmd = strategy::build_arguments(&mix.file_path, &config::AppConfig::default()).expect("parse auto-mix");
+        assert!(cmd.contains("--name=\"Youtube\""), "auto-mix missing Youtube profile");
+        assert!(cmd.contains("--name=\"Domain TLS\""), "auto-mix missing Domain TLS profile");
+        assert!(!cmd.contains("%GameFilter"), "unexpanded var in auto-mix");
+    }
+    strategy::remove_auto_mix(&core_dir);
+
     let lm = lists::ListManager::new(core_dir.clone());
     lm.sync_for_config(&config::AppConfig::default());
     let user_gen_txt = std::fs::read_to_string(lm.user_general_path()).expect("read user general");

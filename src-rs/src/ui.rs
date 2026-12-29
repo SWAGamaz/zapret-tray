@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 
 use crate::autostart;
-use crate::config::{AppConfig, GameFilterMode, IpSetMode, YoutubeWsMode};
+use crate::config::{AppConfig, GameFilterMode, IpSetMode, StrategyScore, YoutubeWsMode};
 use crate::diagnostics::{self, DiagSeverity, DiagnosticItem};
 use crate::dns;
 use crate::dot_matrix::{paint_dot_matrix, paint_phosphor_led};
@@ -77,7 +77,8 @@ enum BgMessage {
     DiagnosticsReady(Vec<DiagnosticItem>, bool),
     MaintenanceResult(String),
     HostsChecked(String, Option<PathBuf>),
-    ProbeFinished(String),
+    ProbeFinished(String, Option<(String, StrategyScore)>),
+    StrategyScored(String, StrategyScore),
     AutoPickProgress(String, usize, usize),
     AutoPickFinished(Option<String>, String),
     UpdatesChecked {
@@ -345,15 +346,36 @@ impl ZapretApp {
                     app.pending_app_update = Some(ReleaseCheckResult {
                         success: true,
                         local_version: updater::APP_VERSION.to_string(),
-                        latest_version: Some("v2.0.3".to_string()),
+                        latest_version: Some("v2.0.5".to_string()),
                         update_available: true,
                         asset_url: Some("https://example.invalid/ZapretTray.exe".to_string()),
                         asset_name: Some("ZapretTray.exe".to_string()),
                         expected_size: 0,
                         expected_sha256: None,
-                        message: "Доступна версия 2.0.3".to_string(),
+                        message: "Доступна версия 2.0.5".to_string(),
                     });
-                    app.update_status = "Доступна версия 2.0.3".to_string();
+                    app.update_status = "Доступна версия 2.0.5".to_string();
+                }
+                "ranked" => {
+                    app.config.selected_strategy = "general (ALT4)".to_string();
+                    app.config.strategy_scores.insert(
+                        "general (ALT4)".to_string(),
+                        StrategyScore { passed: 8, total: 8, discord_ok: 3, youtube_ok: 2, game_cf_ok: 3, latency_ms: 192 },
+                    );
+                    app.config.strategy_scores.insert(
+                        "general (FAKE TLS AUTO ALT2)".to_string(),
+                        StrategyScore { passed: 8, total: 8, discord_ok: 3, youtube_ok: 2, game_cf_ok: 3, latency_ms: 224 },
+                    );
+                    app.config.strategy_scores.insert(
+                        "general (ALT11)".to_string(),
+                        StrategyScore { passed: 6, total: 8, discord_ok: 3, youtube_ok: 2, game_cf_ok: 1, latency_ms: 268 },
+                    );
+                    app.config.strategy_scores.insert(
+                        "general (ALT2)".to_string(),
+                        StrategyScore { passed: 3, total: 8, discord_ok: 1, youtube_ok: 1, game_cf_ok: 1, latency_ms: 410 },
+                    );
+                    app.probe_text = "Рабочих 8/8: 2 · лучшая ALT4".to_string();
+                    cc.egui_ctx.memory_mut(|m| m.open_popup(Id::new("strategy_obsidian_combo").with("popup")));
                 }
                 "settings" => app.tab = ActiveTab::Settings,
                 "diag" => {
@@ -490,7 +512,13 @@ impl ZapretApp {
             return;
         }
         self.is_probing = true;
-        self.probe_text = "Проверка Discord и YouTube…".to_string();
+        self.probe_text = "Проверка Discord, YouTube, EOS/CF…".to_string();
+        let active_name = self
+            .engine
+            .snapshot()
+            .active_strategy
+            .unwrap_or_else(|| self.config.selected_strategy.clone());
+        let is_running = self.engine.snapshot().state == EngineState::Running;
         let tx = self.bg_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -511,7 +539,8 @@ impl ZapretApp {
                 res.game_total,
                 ping
             );
-            let _ = tx.send(BgMessage::ProbeFinished(text));
+            let scored = is_running.then(|| (active_name, res.to_score()));
+            let _ = tx.send(BgMessage::ProbeFinished(text, scored));
             ctx.request_repaint();
         });
     }
@@ -528,10 +557,12 @@ impl ZapretApp {
         self.tab = ActiveTab::Main;
         self.is_auto_picking = true;
         self.auto_pick_cancel.store(false, Ordering::Relaxed);
-        self.auto_pick_status = "Подготовка подбора…".to_string();
-        self.probe_text = "Подбор рабочей стратегии…".to_string();
+        self.auto_pick_status = "Полный тест стратегий…".to_string();
+        self.probe_text = "Проверка всех стратегий…".to_string();
+        self.config.strategy_scores.clear();
 
         let eng = self.engine.clone();
+        let core_dir = self.core_dir.clone();
         let strats = self.strategies.clone();
         let cfg = self.config.clone();
         let cancel = self.auto_pick_cancel.clone();
@@ -541,27 +572,45 @@ impl ZapretApp {
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
             let ctx_prog = ctx_p.clone();
-            let (winner, probe) = tester::auto_pick(&eng, &strats, &cfg, &cancel, |name, idx, total| {
-                let _ = tx_prog.send(BgMessage::AutoPickProgress(name.to_string(), idx, total));
-                ctx_prog.request_repaint();
-            });
+            let tx_score = tx.clone();
+            let ctx_score = ctx_p.clone();
+            let summary = tester::auto_pick(
+                &eng,
+                &core_dir,
+                &strats,
+                &cfg,
+                &cancel,
+                |name, idx, total| {
+                    let _ = tx_prog.send(BgMessage::AutoPickProgress(name.to_string(), idx, total));
+                    ctx_prog.request_repaint();
+                },
+                |name, score| {
+                    let _ = tx_score.send(BgMessage::StrategyScored(name.to_string(), score));
+                    ctx_score.request_repaint();
+                },
+            );
 
-            if cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(BgMessage::AutoPickFinished(None, "Подбор остановлен".to_string()));
-            } else if let (Some(w), Some(res)) = (winner, probe) {
+            if let (Some(w), Some(res)) = (summary.winner, summary.probe) {
                 let ping = if res.avg_latency_ms > 0 {
                     format!(" · {} ms", res.avg_latency_ms)
                 } else {
                     String::new()
                 };
-                let msg = format!(
-                    "Найдена: {} ({}/{}{})",
-                    w.name,
-                    res.total_score(),
-                    res.total_checks(),
-                    ping
-                );
+                let msg = if summary.used_auto_mix {
+                    format!("Авто-микс ({}/{}{})", res.total_score(), res.total_checks(), ping)
+                } else if summary.full_pass_count > 1 {
+                    format!(
+                        "Рабочих 8/8: {} · {} ({} ms)",
+                        summary.full_pass_count, w.name, res.avg_latency_ms
+                    )
+                } else if summary.cancelled {
+                    format!("Остановлено · лучшая: {} ({}/{})", w.name, res.total_score(), res.total_checks())
+                } else {
+                    format!("Лучшая: {} ({}/{}{})", w.name, res.total_score(), res.total_checks(), ping)
+                };
                 let _ = tx.send(BgMessage::AutoPickFinished(Some(w.name), msg));
+            } else if summary.cancelled {
+                let _ = tx.send(BgMessage::AutoPickFinished(None, "Подбор остановлен".to_string()));
             } else {
                 let _ = tx.send(BgMessage::AutoPickFinished(
                     None,
@@ -740,9 +789,16 @@ impl ZapretApp {
                         open_notepad_and_select_hosts(&p);
                     }
                 }
-                BgMessage::ProbeFinished(text) => {
+                BgMessage::ProbeFinished(text, scored) => {
                     self.is_probing = false;
                     self.probe_text = text;
+                    if let Some((name, sc)) = scored {
+                        self.config.strategy_scores.insert(name, sc);
+                        self.save_config();
+                    }
+                }
+                BgMessage::StrategyScored(name, sc) => {
+                    self.config.strategy_scores.insert(name, sc);
                 }
                 BgMessage::AutoPickProgress(name, idx, total) => {
                     self.auto_pick_status = format!("Тест {idx}/{total} · {name}");
@@ -751,10 +807,14 @@ impl ZapretApp {
                 BgMessage::AutoPickFinished(winner, text) => {
                     self.is_auto_picking = false;
                     self.probe_text = text;
+                    self.strategies = strategy::discover_strategies(&self.core_dir);
+                    if let Ok(mut g) = self.shared_strategies.lock() {
+                        *g = self.strategies.clone();
+                    }
                     if let Some(w) = winner {
                         self.config.selected_strategy = w;
-                        self.save_config();
                     }
+                    self.save_config();
                 }
                 BgMessage::UpdatesChecked {
                     core_res,
@@ -1272,18 +1332,46 @@ impl ZapretApp {
                 .map(|s| s.display_name)
                 .unwrap_or_else(|| "—".to_string());
 
-            let items: Vec<(String, String)> = self
+            let selected_dot = self
+                .config
+                .strategy_scores
+                .get(&self.config.selected_strategy)
+                .map(score_dot_color);
+
+            // Rank dropdown: tested strategies first (highest score + lowest latency), then untested
+            let mut ranked_items: Vec<(Option<StrategyScore>, StrategyInfo)> = self
                 .strategies
                 .iter()
-                .map(|s| (s.name.clone(), s.display_name.clone()))
+                .map(|s| (self.config.strategy_scores.get(&s.name).cloned(), s.clone()))
+                .collect();
+            ranked_items.sort_by(|(sa, ia), (sb, ib)| match (sa, sb) {
+                (Some(a), Some(b)) => b.rank_key().cmp(&a.rank_key()),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => {
+                    let na = strategy::is_not_recommended_strategy(&ia.file_path);
+                    let nb = strategy::is_not_recommended_strategy(&ib.file_path);
+                    na.cmp(&nb)
+                }
+            });
+
+            let items: Vec<ScoredComboItem> = ranked_items
+                .into_iter()
+                .map(|(sc, s)| ScoredComboItem {
+                    key: s.name,
+                    label: s.display_name,
+                    dot_color: sc.as_ref().map(score_dot_color),
+                    meta: sc.map(|v| v.compact_label()),
+                })
                 .collect();
 
-            if let Some(next_name) = obsidian_combo(
+            if let Some(next_name) = obsidian_strategy_combo(
                 ui,
                 Id::new("strategy_obsidian_combo"),
                 combo_rect,
                 &selected_display,
                 &self.config.selected_strategy,
+                selected_dot,
                 &items,
                 combo_enabled,
                 12.5,
@@ -1997,6 +2085,199 @@ fn paint_smooth_rounded_radial_glow(
     }
 
     painter.add(Shape::mesh(mesh));
+}
+
+struct ScoredComboItem {
+    key: String,
+    label: String,
+    dot_color: Option<Color32>,
+    meta: Option<String>,
+}
+
+fn score_dot_color(sc: &StrategyScore) -> Color32 {
+    if sc.is_full_pass() {
+        EMERALD
+    } else if sc.is_partial_pass() {
+        AMBER
+    } else {
+        Color32::from_rgb(0x52, 0x52, 0x5B)
+    }
+}
+
+/// Ranked matte-obsidian dropdown for strategies with surgical status dots & right-aligned score/ping.
+#[allow(clippy::too_many_arguments)]
+fn obsidian_strategy_combo(
+    ui: &mut egui::Ui,
+    id: Id,
+    rect: Rect,
+    selected_label: &str,
+    selected_key: &str,
+    selected_dot: Option<Color32>,
+    items: &[ScoredComboItem],
+    enabled: bool,
+    font_size: f32,
+) -> Option<String> {
+    let popup_id = id.with("popup");
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+
+    if enabled && resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+
+    let alpha = if enabled { 1.0 } else { 0.45 };
+    let fade = |c: Color32| c.gamma_multiply(alpha);
+
+    let border = if is_open {
+        srgba(0xFF, 0xFF, 0xFF, 0x40)
+    } else if enabled && resp.hovered() {
+        BORDER_STRONG
+    } else {
+        BORDER_HAIRLINE
+    };
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(12),
+        fade(BG_CHAMBER),
+        Stroke::new(1.0_f32, fade(border)),
+        StrokeKind::Inside,
+    );
+
+    let mut text_left = rect.left() + 12.0;
+    if let Some(dc) = selected_dot {
+        painter.circle_filled(Pos2::new(rect.left() + 13.0, rect.center().y), 3.0, fade(dc));
+        text_left = rect.left() + 23.0;
+    }
+
+    let text_clip = Rect::from_min_max(
+        Pos2::new(text_left, rect.top()),
+        Pos2::new(rect.right() - 26.0, rect.bottom()),
+    );
+    painter.with_clip_rect(text_clip).text(
+        Pos2::new(text_clip.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        selected_label,
+        regular(font_size),
+        fade(TEXT_PRIMARY),
+    );
+
+    let cx = rect.right() - 15.0;
+    let cy = rect.center().y;
+    painter.add(Shape::convex_polygon(
+        vec![
+            Pos2::new(cx - 4.0, cy - 2.0),
+            Pos2::new(cx + 4.0, cy - 2.0),
+            Pos2::new(cx, cy + 2.5),
+        ],
+        fade(TEXT_SECONDARY),
+        Stroke::NONE,
+    ));
+
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let mut picked: Option<String> = None;
+    if is_open && enabled {
+        let popup_w = rect.width().max(312.0).min(312.0);
+        let popup_pos = Pos2::new(rect.left(), rect.bottom() + 4.0);
+        let area_resp = egui::Area::new(popup_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(popup_pos)
+            .show(ui.ctx(), |ui| {
+                Frame::NONE
+                    .fill(BG_MODULE)
+                    .stroke(Stroke::new(1.0_f32, srgba(0xFF, 0xFF, 0xFF, 0x2C)))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(4, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(popup_w - 8.0);
+                        ui.set_max_width(popup_w - 8.0);
+                        ScrollArea::vertical()
+                            .max_height(136.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for item in items {
+                                    let is_sel = item.key.eq_ignore_ascii_case(selected_key);
+                                    let (ir, r) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 27.0),
+                                        Sense::click(),
+                                    );
+                                    let bg = if r.hovered() {
+                                        Color32::from_rgb(0x2A, 0x2A, 0x2D)
+                                    } else if is_sel {
+                                        Color32::from_rgb(0x24, 0x24, 0x27)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    ui.painter().rect_filled(ir, CornerRadius::same(8), bg);
+
+                                    let mut left_x = ir.left() + 9.0;
+                                    if let Some(dc) = item.dot_color {
+                                        ui.painter().circle_filled(
+                                            Pos2::new(ir.left() + 11.0, ir.center().y),
+                                            2.8,
+                                            dc,
+                                        );
+                                        left_x = ir.left() + 21.0;
+                                    }
+
+                                    let mut right_limit = ir.right() - 8.0;
+                                    if let Some(meta) = &item.meta {
+                                        let galley = ui.painter().layout_no_wrap(
+                                            meta.clone(),
+                                            regular(10.5),
+                                            TEXT_MUTED,
+                                        );
+                                        let meta_w = galley.size().x;
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                ir.right() - 8.0 - meta_w,
+                                                ir.center().y - galley.size().y * 0.5,
+                                            ),
+                                            galley,
+                                            TEXT_MUTED,
+                                        );
+                                        right_limit = (ir.right() - 14.0 - meta_w).max(left_x + 40.0);
+                                    }
+
+                                    let clip = Rect::from_min_max(
+                                        Pos2::new(left_x, ir.top()),
+                                        Pos2::new(right_limit, ir.bottom()),
+                                    );
+                                    ui.painter().with_clip_rect(clip).text(
+                                        Pos2::new(left_x, ir.center().y),
+                                        Align2::LEFT_CENTER,
+                                        &item.label,
+                                        regular(11.8),
+                                        if is_sel { Color32::WHITE } else { TEXT_PRIMARY },
+                                    );
+
+                                    if r.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if r.clicked() {
+                                        picked = Some(item.key.clone());
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        if ui.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                if !rect.contains(pos) && !area_resp.response.rect.contains(pos) {
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            }
+        }
+    }
+
+    picked
 }
 
 /// Custom matte-obsidian dropdown matching WPF ObsidianComboBox 1-to-1.

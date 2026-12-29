@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, StrategyScore};
 use crate::engine::ZapretEngine;
-use crate::strategy::StrategyInfo;
+use crate::strategy::{self, StrategyInfo, AUTO_MIX_NAME};
 
 // Endpoints with min_bytes > 0 use GET and must transfer >= 24 KB to catch the 16 KB DPI stall.
 const DISCORD_PROBES: &[(&str, usize)] = &[
@@ -67,23 +67,28 @@ impl ProbeResult {
             && self.game_passed == self.game_total
     }
 
-    fn is_better_than(&self, other: &Self) -> bool {
-        let a = (
-            self.total_score(),
-            self.game_passed,
-            self.discord_passed,
-            self.youtube_passed,
-            std::cmp::Reverse(if self.avg_latency_ms == 0 { u64::MAX } else { self.avg_latency_ms }),
-        );
-        let b = (
-            other.total_score(),
-            other.game_passed,
-            other.discord_passed,
-            other.youtube_passed,
-            std::cmp::Reverse(if other.avg_latency_ms == 0 { u64::MAX } else { other.avg_latency_ms }),
-        );
-        a > b
+    pub fn to_score(&self) -> StrategyScore {
+        StrategyScore {
+            passed: self.total_score() as u8,
+            total: self.total_checks() as u8,
+            discord_ok: self.discord_passed as u8,
+            youtube_ok: self.youtube_passed as u8,
+            game_cf_ok: self.game_passed as u8,
+            latency_ms: self.avg_latency_ms,
+        }
     }
+
+    fn is_better_than(&self, other: &Self) -> bool {
+        self.to_score().rank_key() > other.to_score().rank_key()
+    }
+}
+
+pub struct AutoPickSummary {
+    pub winner: Option<StrategyInfo>,
+    pub probe: Option<ProbeResult>,
+    pub full_pass_count: usize,
+    pub used_auto_mix: bool,
+    pub cancelled: bool,
 }
 
 pub fn probe_current(cancel: &AtomicBool) -> ProbeResult {
@@ -167,23 +172,34 @@ fn probe_all_services(cancel: &AtomicBool, timeout_secs: u64, allow_retry: bool)
     }
 }
 
+/// Full-scan auto-picker:
+/// 1. Tests ALL recommended strategies across Discord, YouTube, and EOS/WARDOGS/Cloudflare (24KB payload).
+/// 2. Records live per-strategy scores so ALL working strategies are ranked & marked in the dropdown.
+/// 3. If no single strategy passes 8/8, dynamically synthesizes & tests a hybrid `Авто-микс`
+///    combining the best YouTube profile with the best Discord/EOS/Cloudflare/GameFilter profile.
 pub fn auto_pick(
     engine: &ZapretEngine,
+    core_dir: &std::path::Path,
     all_strategies: &[StrategyInfo],
     config: &AppConfig,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(&str, usize, usize),
-) -> (Option<StrategyInfo>, Option<ProbeResult>) {
-    let ordered = order_strategies(all_strategies, &config.selected_strategy);
+    mut on_score: impl FnMut(&str, StrategyScore),
+) -> AutoPickSummary {
+    let ordered = order_strategies_for_full_scan(all_strategies, &config.selected_strategy);
     let total = ordered.len();
 
     let mut best_strat: Option<StrategyInfo> = None;
     let mut best_res: Option<ProbeResult> = None;
+    let mut best_yt: Option<(StrategyInfo, ProbeResult)> = None;
+    let mut best_net: Option<(StrategyInfo, ProbeResult)> = None;
+    let mut full_pass_count = 0usize;
+    let mut cancelled = false;
 
     for (idx, candidate) in ordered.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            engine.stop(config.unload_win_divert_on_stop);
-            return (None, None);
+            cancelled = true;
+            break;
         }
 
         on_progress(&candidate.name, idx + 1, total);
@@ -193,22 +209,41 @@ pub fn auto_pick(
         }
 
         // Let WinDivert filter attach cleanly before probing
-        for _ in 0..16 {
+        for _ in 0..12 {
             if cancel.load(Ordering::Relaxed) {
-                engine.stop(config.unload_win_divert_on_stop);
-                return (None, None);
+                cancelled = true;
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        if cancelled {
+            break;
+        }
 
-        let probe = probe_all_services(cancel, 4, false);
-        let verdict = if probe.is_full_pass() {
-            "подходит!"
+        let probe = probe_all_services(cancel, 3, false);
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+
+        let score = probe.to_score();
+        on_score(&candidate.name, score);
+
+        if probe.is_full_pass() {
+            full_pass_count += 1;
+        }
+
+        let tag = if probe.is_full_pass() {
+            "OK"
+        } else if probe.total_score() >= 5 {
+            "частично"
         } else {
-            "не все сервисы"
+            "слабо"
         };
         engine.append_log(&format!(
-            "[подбор] {}: DC {}/{} · YT {}/{} · EOS/CF {}/{} ({} ms) — {}",
+            "[подбор {}/{}] {}: DC {}/{} · YT {}/{} · CF/EOS {}/{} ({} ms) — {}",
+            idx + 1,
+            total,
             candidate.name,
             probe.discord_passed,
             probe.discord_total,
@@ -217,7 +252,7 @@ pub fn auto_pick(
             probe.game_passed,
             probe.game_total,
             probe.avg_latency_ms,
-            verdict
+            tag
         ));
 
         if best_res.as_ref().is_none_or(|b| probe.is_better_than(b)) {
@@ -225,45 +260,152 @@ pub fn auto_pick(
             best_res = Some(probe.clone());
         }
 
-        if probe.is_full_pass() {
-            if !engine.promote_test_to_running() {
-                let _ = engine.start(&candidate, config, false);
-            }
-            return (Some(candidate), Some(probe));
+        // Track best YouTube specialist and best Discord/CF/EOS/Game specialist for hybrid Auto-Mix
+        let yt_key = (
+            probe.youtube_passed,
+            probe.total_score(),
+            std::cmp::Reverse(if probe.avg_latency_ms == 0 { u64::MAX } else { probe.avg_latency_ms }),
+        );
+        if best_yt.as_ref().is_none_or(|(_, b)| {
+            yt_key
+                > (
+                    b.youtube_passed,
+                    b.total_score(),
+                    std::cmp::Reverse(if b.avg_latency_ms == 0 { u64::MAX } else { b.avg_latency_ms }),
+                )
+        }) {
+            best_yt = Some((candidate.clone(), probe.clone()));
         }
+
+        let net_key = (
+            probe.discord_passed + probe.game_passed,
+            probe.game_passed,
+            std::cmp::Reverse(if probe.avg_latency_ms == 0 { u64::MAX } else { probe.avg_latency_ms }),
+        );
+        if best_net.as_ref().is_none_or(|(_, b)| {
+            net_key
+                > (
+                    b.discord_passed + b.game_passed,
+                    b.game_passed,
+                    std::cmp::Reverse(if b.avg_latency_ms == 0 { u64::MAX } else { b.avg_latency_ms }),
+                )
+        }) {
+            best_net = Some((candidate.clone(), probe.clone()));
+        }
+    }
+
+    // Dynamic hybrid synthesis: if no single strategy achieved 8/8, combine best YouTube + best Net/Games!
+    let mut used_auto_mix = false;
+    let best_is_full = best_res.as_ref().is_some_and(ProbeResult::is_full_pass);
+
+    if !cancelled && !best_is_full {
+        if let (Some((yt_s, yt_r)), Some((net_s, net_r))) = (best_yt, best_net) {
+            let best_single_score = best_res.as_ref().map_or(0, ProbeResult::total_score);
+            let combined_potential = yt_r.youtube_passed + net_r.discord_passed + net_r.game_passed;
+
+            if !yt_s.name.eq_ignore_ascii_case(&net_s.name)
+                && yt_r.youtube_passed > 0
+                && (net_r.discord_passed + net_r.game_passed) > 0
+                && combined_potential > best_single_score
+            {
+                on_progress("Авто-микс (сборка…)", total, total);
+                engine.append_log(&format!(
+                    "[авто-микс] Сборка гибрида: YouTube из {} + Сеть/Игры из {}…",
+                    yt_s.name, net_s.name
+                ));
+
+                if let Ok(mix_info) = strategy::synthesize_auto_mix(core_dir, &yt_s, &net_s) {
+                    if engine.start(&mix_info, config, true).is_ok() {
+                        std::thread::sleep(Duration::from_millis(1200));
+                        let mix_probe = probe_all_services(cancel, 4, true);
+                        engine.append_log(&format!(
+                            "[авто-микс] Результат: DC {}/{} · YT {}/{} · CF/EOS {}/{} ({} ms)",
+                            mix_probe.discord_passed,
+                            mix_probe.discord_total,
+                            mix_probe.youtube_passed,
+                            mix_probe.youtube_total,
+                            mix_probe.game_passed,
+                            mix_probe.game_total,
+                            mix_probe.avg_latency_ms
+                        ));
+                        if best_res.as_ref().is_none_or(|b| mix_probe.is_better_than(b)) {
+                            on_score(&mix_info.name, mix_probe.to_score());
+                            if mix_probe.is_full_pass() {
+                                full_pass_count += 1;
+                            }
+                            if !engine.promote_test_to_running() {
+                                let _ = engine.start(&mix_info, config, false);
+                            }
+                            best_strat = Some(mix_info);
+                            best_res = Some(mix_probe);
+                            used_auto_mix = true;
+                        } else {
+                            strategy::remove_auto_mix(core_dir);
+                        }
+                    } else {
+                        strategy::remove_auto_mix(core_dir);
+                    }
+                }
+            }
+        }
+    } else if !cancelled && best_is_full {
+        // A clean native strategy hit 8/8 — remove any stale Auto-Mix file
+        strategy::remove_auto_mix(core_dir);
+    }
+
+    if used_auto_mix {
+        return AutoPickSummary {
+            winner: best_strat,
+            probe: best_res,
+            full_pass_count,
+            used_auto_mix: true,
+            cancelled: false,
+        };
     }
 
     if let (Some(best), Some(res)) = (best_strat, best_res) {
         if res.total_score() > 0 {
             let _ = engine.start(&best, config, false);
-            return (Some(best), Some(res));
+            return AutoPickSummary {
+                winner: Some(best),
+                probe: Some(res),
+                full_pass_count,
+                used_auto_mix: false,
+                cancelled,
+            };
         }
         engine.stop(config.unload_win_divert_on_stop);
-        return (None, Some(res));
+        return AutoPickSummary {
+            winner: None,
+            probe: Some(res),
+            full_pass_count,
+            used_auto_mix: false,
+            cancelled,
+        };
     }
 
     engine.stop(config.unload_win_divert_on_stop);
-    (None, None)
+    AutoPickSummary {
+        winner: None,
+        probe: None,
+        full_pass_count,
+        used_auto_mix: false,
+        cancelled,
+    }
 }
 
-fn order_strategies(all: &[StrategyInfo], selected: &str) -> Vec<StrategyInfo> {
+fn order_strategies_for_full_scan(all: &[StrategyInfo], selected: &str) -> Vec<StrategyInfo> {
     let mut out = Vec::with_capacity(all.len());
-    let mut deferred = Vec::new();
     let mut seen = HashSet::new();
 
-    let is_not_recommended = |s: &StrategyInfo| -> bool {
-        std::fs::read_to_string(&s.file_path)
-            .map(|c| {
-                c.lines()
-                    .take(8)
-                    .any(|l| l.to_ascii_uppercase().contains("NOT RECOMMENDED"))
-            })
-            .unwrap_or(false)
+    let is_skip = |s: &StrategyInfo| -> bool {
+        s.name.eq_ignore_ascii_case(AUTO_MIX_NAME)
+            || strategy::is_not_recommended_strategy(&s.file_path)
     };
 
     let mut try_add = |name: &str| {
         if let Some(found) = all.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
-            if !is_not_recommended(found) && seen.insert(found.name.to_ascii_lowercase()) {
+            if !is_skip(found) && seen.insert(found.name.to_ascii_lowercase()) {
                 out.push(found.clone());
             }
         }
@@ -276,15 +418,19 @@ fn order_strategies(all: &[StrategyInfo], selected: &str) -> Vec<StrategyInfo> {
         try_add(selected);
     }
     for s in all {
-        if seen.insert(s.name.to_ascii_lowercase()) {
-            if is_not_recommended(s) {
-                deferred.push(s.clone());
-            } else {
+        if !is_skip(s) && seen.insert(s.name.to_ascii_lowercase()) {
+            out.push(s.clone());
+        }
+    }
+
+    // Fallback if somehow every strategy was marked not recommended
+    if out.is_empty() {
+        for s in all {
+            if !s.name.eq_ignore_ascii_case(AUTO_MIX_NAME) {
                 out.push(s.clone());
             }
         }
     }
-    out.extend(deferred);
     out
 }
 
