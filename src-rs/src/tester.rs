@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{AppConfig, StrategyScore};
 use crate::engine::ZapretEngine;
+use crate::games::GameBackend;
 use crate::strategy::{self, StrategyInfo, AUTO_MIX_NAME};
 
 // Endpoints with min_bytes > 0 use GET and must transfer >= 24 KB to catch the 16 KB DPI stall.
@@ -25,6 +26,19 @@ const GAME_CF_PROBES: &[(&str, usize)] = &[
     ("https://live.wardogs.bulkhead.pragmaengine.com/", 0),
     ("https://speed.cloudflare.com/__down?bytes=32768", 24 * 1024),
 ];
+
+const PHOTON_CF_PROBES: &[(&str, usize)] = &[
+    ("https://ns.photonengine.io/", 0),
+    ("https://dashboard.photonengine.com/", 0),
+    ("https://speed.cloudflare.com/__down?bytes=32768", 24 * 1024),
+];
+
+fn game_probes_for(backend: GameBackend) -> &'static [(&'static str, usize)] {
+    match backend {
+        GameBackend::EosCloudflare => GAME_CF_PROBES,
+        GameBackend::Photon => PHOTON_CF_PROBES,
+    }
+}
 
 const PREFERRED_ORDER: &[&str] = &[
     "general (ALT11)",
@@ -91,11 +105,17 @@ pub struct AutoPickSummary {
     pub cancelled: bool,
 }
 
-pub fn probe_current(cancel: &AtomicBool) -> ProbeResult {
-    probe_all_services(cancel, 4, true)
+pub fn probe_current(cancel: &AtomicBool, backend: GameBackend) -> ProbeResult {
+    probe_all_services(cancel, backend, 4, true)
 }
 
-fn probe_all_services(cancel: &AtomicBool, timeout_secs: u64, allow_retry: bool) -> ProbeResult {
+fn probe_all_services(
+    cancel: &AtomicBool,
+    backend: GameBackend,
+    timeout_secs: u64,
+    allow_retry: bool,
+) -> ProbeResult {
+    let game_specs = game_probes_for(backend);
     if cancel.load(Ordering::Relaxed) {
         return ProbeResult {
             discord_passed: 0,
@@ -103,12 +123,12 @@ fn probe_all_services(cancel: &AtomicBool, timeout_secs: u64, allow_retry: bool)
             youtube_passed: 0,
             youtube_total: YOUTUBE_PROBES.len(),
             game_passed: 0,
-            game_total: GAME_CF_PROBES.len(),
+            game_total: game_specs.len(),
             avg_latency_ms: 0,
         };
     }
 
-    // Run all 8 checks concurrently across Discord, YouTube, and EOS/WARDOGS/Cloudflare
+    // Run all 8 checks concurrently across Discord, YouTube, and active Game Backend / Cloudflare
     let spawn_group = |specs: &'static [(&'static str, usize)]| {
         specs
             .iter()
@@ -129,7 +149,7 @@ fn probe_all_services(cancel: &AtomicBool, timeout_secs: u64, allow_retry: bool)
 
     let dc_handles = spawn_group(DISCORD_PROBES);
     let yt_handles = spawn_group(YOUTUBE_PROBES);
-    let gm_handles = spawn_group(GAME_CF_PROBES);
+    let gm_handles = spawn_group(game_specs);
 
     let mut discord_ok = 0usize;
     let mut yt_ok = 0usize;
@@ -167,21 +187,23 @@ fn probe_all_services(cancel: &AtomicBool, timeout_secs: u64, allow_retry: bool)
         youtube_passed: yt_ok,
         youtube_total: YOUTUBE_PROBES.len(),
         game_passed: game_ok,
-        game_total: GAME_CF_PROBES.len(),
+        game_total: game_specs.len(),
         avg_latency_ms: avg,
     }
 }
 
 /// Full-scan auto-picker:
-/// 1. Tests ALL recommended strategies across Discord, YouTube, and EOS/WARDOGS/Cloudflare (24KB payload).
+/// 1. Tests ALL recommended strategies across Discord, YouTube, and active Game Backend (EOS/WARDOGS or Photon) + Cloudflare (24KB).
 /// 2. Records live per-strategy scores so ALL working strategies are ranked & marked in the dropdown.
 /// 3. If no single strategy passes 8/8, dynamically synthesizes & tests a hybrid `Авто-микс`
-///    combining the best YouTube profile with the best Discord/EOS/Cloudflare/GameFilter profile.
+///    combining the best YouTube profile with the best Discord/Game/Cloudflare profile.
+#[allow(clippy::too_many_arguments)]
 pub fn auto_pick(
     engine: &ZapretEngine,
     core_dir: &std::path::Path,
     all_strategies: &[StrategyInfo],
     config: &AppConfig,
+    backend: GameBackend,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(&str, usize, usize),
     mut on_score: impl FnMut(&str, StrategyScore),
@@ -220,7 +242,7 @@ pub fn auto_pick(
             break;
         }
 
-        let probe = probe_all_services(cancel, 3, false);
+        let probe = probe_all_services(cancel, backend, 3, false);
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
@@ -241,7 +263,7 @@ pub fn auto_pick(
             "слабо"
         };
         engine.append_log(&format!(
-            "[подбор {}/{}] {}: DC {}/{} · YT {}/{} · CF/EOS {}/{} ({} ms) — {}",
+            "[подбор {}/{}] {}: DC {}/{} · YT {}/{} · {} {}/{} ({} ms) — {}",
             idx + 1,
             total,
             candidate.name,
@@ -249,6 +271,7 @@ pub fn auto_pick(
             probe.discord_total,
             probe.youtube_passed,
             probe.youtube_total,
+            backend.short_label(),
             probe.game_passed,
             probe.game_total,
             probe.avg_latency_ms,
@@ -317,13 +340,14 @@ pub fn auto_pick(
                 if let Ok(mix_info) = strategy::synthesize_auto_mix(core_dir, &yt_s, &net_s) {
                     if engine.start(&mix_info, config, true).is_ok() {
                         std::thread::sleep(Duration::from_millis(1200));
-                        let mix_probe = probe_all_services(cancel, 4, true);
+                        let mix_probe = probe_all_services(cancel, backend, 4, true);
                         engine.append_log(&format!(
-                            "[авто-микс] Результат: DC {}/{} · YT {}/{} · CF/EOS {}/{} ({} ms)",
+                            "[авто-микс] Результат: DC {}/{} · YT {}/{} · {} {}/{} ({} ms)",
                             mix_probe.discord_passed,
                             mix_probe.discord_total,
                             mix_probe.youtube_passed,
                             mix_probe.youtube_total,
+                            backend.short_label(),
                             mix_probe.game_passed,
                             mix_probe.game_total,
                             mix_probe.avg_latency_ms

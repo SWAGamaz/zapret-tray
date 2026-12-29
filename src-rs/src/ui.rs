@@ -10,11 +10,12 @@ use eframe::egui::{
 };
 
 use crate::autostart;
-use crate::config::{AppConfig, GameFilterMode, IpSetMode, StrategyScore, YoutubeWsMode};
+use crate::config::{AppConfig, GameFilterMode, GameProfile, IpSetMode, StrategyScore, YoutubeWsMode};
 use crate::diagnostics::{self, DiagSeverity, DiagnosticItem};
 use crate::dns;
 use crate::dot_matrix::{paint_dot_matrix, paint_phosphor_led};
 use crate::engine::{EngineState, ZapretEngine};
+use crate::games::{self, DetectedGame, GameBackend};
 use crate::lists::ListManager;
 use crate::strategy::{self, StrategyInfo};
 use crate::tester;
@@ -72,6 +73,14 @@ pub struct PreviewCapture {
     pub requested: bool,
 }
 
+#[derive(Debug, Clone)]
+struct BaseProfileSnapshot {
+    strategy: String,
+    game_filter: GameFilterMode,
+    ip_set: IpSetMode,
+    was_running: bool,
+}
+
 enum BgMessage {
     AutostartSynced(bool),
     DiagnosticsReady(Vec<DiagnosticItem>, bool),
@@ -81,6 +90,10 @@ enum BgMessage {
     StrategyScored(String, StrategyScore),
     AutoPickProgress(String, usize, usize),
     AutoPickFinished(Option<String>, String),
+    GameStateChanged {
+        game: Option<DetectedGame>,
+        apply_override: Option<(String, GameFilterMode, IpSetMode)>,
+    },
     UpdatesChecked {
         core_res: ReleaseCheckResult,
         app_res: Option<ReleaseCheckResult>,
@@ -96,6 +109,9 @@ pub struct ZapretApp {
     core_dir: PathBuf,
     config: AppConfig,
     shared_config: Arc<Mutex<AppConfig>>,
+    shared_base_snapshot: Arc<Mutex<Option<BaseProfileSnapshot>>>,
+    shared_busy: Arc<AtomicBool>,
+    active_game: Option<DetectedGame>,
     list_manager: ListManager,
     engine: ZapretEngine,
     updater: Arc<GitHubUpdater>,
@@ -197,6 +213,8 @@ impl ZapretApp {
 
         let shared_config = Arc::new(Mutex::new(config.clone()));
         let shared_strategies = Arc::new(Mutex::new(strategies.clone()));
+        let shared_base_snapshot: Arc<Mutex<Option<BaseProfileSnapshot>>> = Arc::new(Mutex::new(None));
+        let shared_busy = Arc::new(AtomicBool::new(false));
         let (tray_ui_tx, tray_ui_rx) = mpsc::channel::<TrayEvent>();
 
         let tray = if is_preview {
@@ -288,6 +306,9 @@ impl ZapretApp {
             core_dir: core_dir.clone(),
             config,
             shared_config,
+            shared_base_snapshot,
+            shared_busy,
+            active_game: None,
             list_manager,
             engine,
             updater,
@@ -377,6 +398,25 @@ impl ZapretApp {
                     app.probe_text = "Рабочих 8/8: 2 · лучшая ALT4".to_string();
                     cc.egui_ctx.memory_mut(|m| m.open_popup(Id::new("strategy_obsidian_combo").with("popup")));
                 }
+                "game" => {
+                    app.preview_force_active = true;
+                    app.active_game = Some(DetectedGame {
+                        id: "phasmophobia".to_string(),
+                        display_name: "Phasmophobia".to_string(),
+                        backend: GameBackend::Photon,
+                    });
+                    app.config.game_profiles.insert(
+                        "phasmophobia".to_string(),
+                        GameProfile {
+                            display_name: "Phasmophobia".to_string(),
+                            strategy: "general (ALT4)".to_string(),
+                            game_filter: GameFilterMode::Udp,
+                            ip_set: IpSetMode::Loaded,
+                            enabled: true,
+                        },
+                    );
+                    app.probe_text = "DC 3/3 · YT 2/2 · Photon 3/3 · 184 ms".to_string();
+                }
                 "settings" => app.tab = ActiveTab::Settings,
                 "diag" => {
                     app.tab = ActiveTab::Network;
@@ -405,6 +445,180 @@ impl ZapretApp {
             app.spawn_start_selected(&cc.egui_ctx);
         }
 
+        // Background Win32 game process watcher (runs even while tray window is hidden!)
+        if !is_preview {
+            let eng_w = app.engine.clone();
+            let cfg_w = app.shared_config.clone();
+            let strats_w = app.shared_strategies.clone();
+            let base_w = app.shared_base_snapshot.clone();
+            let busy_w = app.shared_busy.clone();
+            let tx_w = app.bg_tx.clone();
+            let ctx_w = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let mut current_game_id: Option<String> = None;
+                std::thread::sleep(Duration::from_secs(2));
+                loop {
+                    std::thread::sleep(Duration::from_secs(3));
+                    if busy_w.load(Ordering::Relaxed) {
+                        continue;
+                    }
+
+                    let cfg_snap = cfg_w.lock().unwrap().clone();
+                    if !cfg_snap.auto_game_profiles {
+                        if current_game_id.is_some() {
+                            current_game_id = None;
+                            *base_w.lock().unwrap() = None;
+                            let _ = tx_w.send(BgMessage::GameStateChanged {
+                                game: None,
+                                apply_override: None,
+                            });
+                            ctx_w.request_repaint();
+                        }
+                        continue;
+                    }
+
+                    let detected = games::detect_active_game(&cfg_snap.game_profiles);
+                    let next_id = detected.as_ref().map(|g| g.id.clone());
+                    if next_id == current_game_id {
+                        continue;
+                    }
+                    current_game_id = next_id;
+
+                    match detected {
+                        Some(game) => {
+                            let eng_snap = eng_w.snapshot();
+                            let is_running = matches!(
+                                eng_snap.state,
+                                EngineState::Running | EngineState::Starting
+                            );
+                            {
+                                let mut bg = base_w.lock().unwrap();
+                                if bg.is_none() {
+                                    *bg = Some(BaseProfileSnapshot {
+                                        strategy: cfg_snap.selected_strategy.clone(),
+                                        game_filter: cfg_snap.game_filter,
+                                        ip_set: cfg_snap.ip_set,
+                                        was_running: is_running,
+                                    });
+                                }
+                            }
+
+                            if let Some(prof) = cfg_snap.game_profiles.get(&game.id).cloned() {
+                                let mut runtime_cfg = cfg_snap.clone();
+                                runtime_cfg.selected_strategy = prof.strategy.clone();
+                                runtime_cfg.game_filter = prof.game_filter;
+                                runtime_cfg.ip_set = prof.ip_set;
+                                *cfg_w.lock().unwrap() = runtime_cfg.clone();
+
+                                if !prof.enabled {
+                                    if is_running {
+                                        eng_w.append_log(&format!(
+                                            "[автопрофиль] Игра {} → обход отключён",
+                                            game.display_name
+                                        ));
+                                        eng_w.stop(cfg_snap.unload_win_divert_on_stop);
+                                    }
+                                } else {
+                                    let needs_switch = !is_running
+                                        || !cfg_snap.selected_strategy.eq_ignore_ascii_case(&prof.strategy)
+                                        || cfg_snap.game_filter != prof.game_filter
+                                        || cfg_snap.ip_set != prof.ip_set;
+                                    if needs_switch {
+                                        let strat = {
+                                            let list = strats_w.lock().unwrap();
+                                            list.iter()
+                                                .find(|s| s.name.eq_ignore_ascii_case(&prof.strategy))
+                                                .cloned()
+                                        };
+                                        if let Some(s) = strat {
+                                            eng_w.append_log(&format!(
+                                                "[автопрофиль] Игра {} → {} [GF={}, IPSet={}]",
+                                                game.display_name,
+                                                s.name,
+                                                prof.game_filter.short_label(),
+                                                prof.ip_set.short_label()
+                                            ));
+                                            let _ = eng_w.start(&s, &runtime_cfg, false);
+                                        }
+                                    }
+                                }
+
+                                let _ = tx_w.send(BgMessage::GameStateChanged {
+                                    game: Some(game),
+                                    apply_override: Some((
+                                        prof.strategy,
+                                        prof.game_filter,
+                                        prof.ip_set,
+                                    )),
+                                });
+                            } else {
+                                let _ = tx_w.send(BgMessage::GameStateChanged {
+                                    game: Some(game),
+                                    apply_override: None,
+                                });
+                            }
+                            ctx_w.request_repaint();
+                        }
+                        None => {
+                            let saved_base = base_w.lock().unwrap().take();
+                            if let Some(base) = saved_base {
+                                let eng_snap = eng_w.snapshot();
+                                let is_running = matches!(
+                                    eng_snap.state,
+                                    EngineState::Running | EngineState::Starting
+                                );
+                                let mut restored_cfg = cfg_snap.clone();
+                                restored_cfg.selected_strategy = base.strategy.clone();
+                                restored_cfg.game_filter = base.game_filter;
+                                restored_cfg.ip_set = base.ip_set;
+                                *cfg_w.lock().unwrap() = restored_cfg.clone();
+
+                                let differs = !cfg_snap.selected_strategy.eq_ignore_ascii_case(&base.strategy)
+                                    || cfg_snap.game_filter != base.game_filter
+                                    || cfg_snap.ip_set != base.ip_set
+                                    || is_running != base.was_running;
+
+                                if differs {
+                                    eng_w.append_log(&format!(
+                                        "[автопрофиль] Игра закрыта → возврат на {}",
+                                        base.strategy
+                                    ));
+                                    if base.was_running {
+                                        let strat = {
+                                            let list = strats_w.lock().unwrap();
+                                            list.iter()
+                                                .find(|s| s.name.eq_ignore_ascii_case(&base.strategy))
+                                                .cloned()
+                                        };
+                                        if let Some(s) = strat {
+                                            let _ = eng_w.start(&s, &restored_cfg, false);
+                                        }
+                                    } else if is_running {
+                                        eng_w.stop(cfg_snap.unload_win_divert_on_stop);
+                                    }
+                                }
+
+                                let _ = tx_w.send(BgMessage::GameStateChanged {
+                                    game: None,
+                                    apply_override: Some((
+                                        base.strategy,
+                                        base.game_filter,
+                                        base.ip_set,
+                                    )),
+                                });
+                            } else {
+                                let _ = tx_w.send(BgMessage::GameStateChanged {
+                                    game: None,
+                                    apply_override: None,
+                                });
+                            }
+                            ctx_w.request_repaint();
+                        }
+                    }
+                }
+            });
+        }
+
         if !app.is_visible {
             let h = app.main_hwnd.load(Ordering::Relaxed);
             if h != 0 {
@@ -417,10 +631,94 @@ impl ZapretApp {
     }
 
     fn save_config(&self) {
-        self.config.save(&self.base_dir);
+        let mut to_disk = self.config.clone();
+        // While a game override is active, keep the user's desktop default strategy/filters on disk
+        if self.active_game.is_some() && self.config.auto_game_profiles {
+            if let Ok(g) = self.shared_base_snapshot.lock() {
+                if let Some(base) = g.as_ref() {
+                    to_disk.selected_strategy = base.strategy.clone();
+                    to_disk.game_filter = base.game_filter;
+                    to_disk.ip_set = base.ip_set;
+                }
+            }
+        }
+        to_disk.save(&self.base_dir);
         if let Ok(mut g) = self.shared_config.lock() {
             *g = self.config.clone();
         }
+    }
+
+    fn active_backend(&self) -> GameBackend {
+        self.active_game
+            .as_ref()
+            .map(|g| g.backend)
+            .unwrap_or(GameBackend::EosCloudflare)
+    }
+
+    fn remember_current_for_active_game(&mut self, enabled_override: Option<bool>) {
+        if !self.config.auto_game_profiles {
+            return;
+        }
+        let Some(game) = self.active_game.clone() else {
+            return;
+        };
+        let is_on = enabled_override.unwrap_or_else(|| {
+            matches!(
+                self.engine.snapshot().state,
+                EngineState::Running | EngineState::Starting | EngineState::Testing
+            )
+        });
+        let prof = GameProfile {
+            display_name: game.display_name.clone(),
+            strategy: self.config.selected_strategy.clone(),
+            game_filter: self.config.game_filter,
+            ip_set: self.config.ip_set,
+            enabled: is_on,
+        };
+        self.config.game_profiles.insert(game.id, prof);
+        self.engine.append_log(&format!(
+            "[автопрофиль] Запомнил для {}: {} [GF={}, IPSet={}]",
+            game.display_name,
+            if is_on {
+                self.config.selected_strategy.as_str()
+            } else {
+                "обход выкл"
+            },
+            self.config.game_filter.short_label(),
+            self.config.ip_set.short_label()
+        ));
+        self.save_config();
+    }
+
+    fn clear_active_game_profile(&mut self, ctx: &egui::Context) {
+        let Some(game) = self.active_game.clone() else {
+            return;
+        };
+        self.config.game_profiles.remove(&game.id);
+        let base_opt = self.shared_base_snapshot.lock().unwrap().clone();
+        if let Some(base) = base_opt {
+            self.config.selected_strategy = base.strategy;
+            self.config.game_filter = base.game_filter;
+            self.config.ip_set = base.ip_set;
+            self.save_config();
+            if base.was_running {
+                self.spawn_start_selected(ctx);
+            } else {
+                let eng = self.engine.clone();
+                let unload = self.config.unload_win_divert_on_stop;
+                let c = ctx.clone();
+                std::thread::spawn(move || {
+                    eng.stop(unload);
+                    c.request_repaint();
+                });
+            }
+        } else {
+            self.save_config();
+        }
+        self.engine.append_log(&format!(
+            "[автопрофиль] Сброшен профиль для {}",
+            game.display_name
+        ));
     }
 
     fn selected_strategy(&self) -> Option<StrategyInfo> {
@@ -482,17 +780,21 @@ impl ZapretApp {
         });
     }
 
-    fn spawn_toggle_bypass(&self, ctx: &egui::Context) {
+    fn spawn_toggle_bypass(&mut self, ctx: &egui::Context) {
         if self.is_auto_picking || self.is_updating || !self.core_installed {
             return;
         }
         let st = self.engine.snapshot().state;
+        let next_on = !matches!(st, EngineState::Running | EngineState::Starting);
+        if self.active_game.is_some() && self.config.auto_game_profiles {
+            self.remember_current_for_active_game(Some(next_on));
+        }
         let eng = self.engine.clone();
         let cfg = self.config.clone();
         let strat = self.selected_strategy();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            if matches!(st, EngineState::Running | EngineState::Starting) {
+            if !next_on {
                 eng.stop(cfg.unload_win_divert_on_stop);
             } else if let Some(s) = strat {
                 let _ = eng.start(&s, &cfg, false);
@@ -512,7 +814,8 @@ impl ZapretApp {
             return;
         }
         self.is_probing = true;
-        self.probe_text = "Проверка Discord, YouTube, EOS/CF…".to_string();
+        let backend = self.active_backend();
+        self.probe_text = format!("Проверка Discord, YouTube, {}…", backend.short_label());
         let active_name = self
             .engine
             .snapshot()
@@ -523,18 +826,19 @@ impl ZapretApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let cancel = AtomicBool::new(false);
-            let res = tester::probe_current(&cancel);
+            let res = tester::probe_current(&cancel, backend);
             let ping = if res.avg_latency_ms > 0 {
                 format!(" · {} ms", res.avg_latency_ms)
             } else {
                 String::new()
             };
             let text = format!(
-                "DC {}/{} · YT {}/{} · CF/EOS {}/{}{}",
+                "DC {}/{} · YT {}/{} · {} {}/{}{}",
                 res.discord_passed,
                 res.discord_total,
                 res.youtube_passed,
                 res.youtube_total,
+                backend.short_label(),
                 res.game_passed,
                 res.game_total,
                 ping
@@ -556,8 +860,13 @@ impl ZapretApp {
 
         self.tab = ActiveTab::Main;
         self.is_auto_picking = true;
+        self.shared_busy.store(true, Ordering::Relaxed);
         self.auto_pick_cancel.store(false, Ordering::Relaxed);
-        self.auto_pick_status = "Полный тест стратегий…".to_string();
+        let backend = self.active_backend();
+        self.auto_pick_status = match &self.active_game {
+            Some(g) => format!("Подбор для {}…", g.display_name),
+            None => "Полный тест стратегий…".to_string(),
+        };
         self.probe_text = "Проверка всех стратегий…".to_string();
         self.config.strategy_scores.clear();
 
@@ -579,6 +888,7 @@ impl ZapretApp {
                 &core_dir,
                 &strats,
                 &cfg,
+                backend,
                 &cancel,
                 |name, idx, total| {
                     let _ = tx_prog.send(BgMessage::AutoPickProgress(name.to_string(), idx, total));
@@ -666,6 +976,7 @@ impl ZapretApp {
         }
         self.tab = ActiveTab::Main;
         self.is_updating = true;
+        self.shared_busy.store(true, Ordering::Relaxed);
         self.update_pct = 0;
         self.update_status = "Загрузка обновления…".to_string();
 
@@ -695,6 +1006,7 @@ impl ZapretApp {
         }
         self.tab = ActiveTab::Main;
         self.is_updating = true;
+        self.shared_busy.store(true, Ordering::Relaxed);
         self.update_pct = 10;
         self.update_status = "Загрузка обновления…".to_string();
 
@@ -806,6 +1118,7 @@ impl ZapretApp {
                 }
                 BgMessage::AutoPickFinished(winner, text) => {
                     self.is_auto_picking = false;
+                    self.shared_busy.store(false, Ordering::Relaxed);
                     self.probe_text = text;
                     self.strategies = strategy::discover_strategies(&self.core_dir);
                     if let Ok(mut g) = self.shared_strategies.lock() {
@@ -813,8 +1126,28 @@ impl ZapretApp {
                     }
                     if let Some(w) = winner {
                         self.config.selected_strategy = w;
+                        if self.active_game.is_some() && self.config.auto_game_profiles {
+                            self.remember_current_for_active_game(Some(true));
+                        } else {
+                            self.save_config();
+                        }
+                    } else {
+                        self.save_config();
                     }
-                    self.save_config();
+                }
+                BgMessage::GameStateChanged {
+                    game,
+                    apply_override,
+                } => {
+                    self.active_game = game;
+                    if let Some((strat, gf, ip)) = apply_override {
+                        self.config.selected_strategy = strat;
+                        self.config.game_filter = gf;
+                        self.config.ip_set = ip;
+                        if let Ok(mut g) = self.shared_config.lock() {
+                            *g = self.config.clone();
+                        }
+                    }
                 }
                 BgMessage::UpdatesChecked {
                     core_res,
@@ -865,6 +1198,7 @@ impl ZapretApp {
                 }
                 BgMessage::CoreInstallFinished(ok, msg, was_running) => {
                     self.is_updating = false;
+                    self.shared_busy.store(false, Ordering::Relaxed);
                     self.update_status = msg;
                     if ok {
                         self.available_core_ver = None;
@@ -897,6 +1231,7 @@ impl ZapretApp {
                 }
                 BgMessage::AppSelfUpdateStarted(ok, msg) => {
                     self.is_updating = false;
+                    self.shared_busy.store(false, Ordering::Relaxed);
                     self.update_status = msg;
                     if ok {
                         self.graceful_exit(ctx);
@@ -1378,7 +1713,11 @@ impl ZapretApp {
             ) {
                 if !next_name.eq_ignore_ascii_case(&self.config.selected_strategy) {
                     self.config.selected_strategy = next_name;
-                    self.save_config();
+                    if self.active_game.is_some() && self.config.auto_game_profiles {
+                        self.remember_current_for_active_game(None);
+                    } else {
+                        self.save_config();
+                    }
                     self.spawn_hot_reload_if_running(ctx);
                 }
             }
@@ -1428,12 +1767,18 @@ impl ZapretApp {
         });
 
         // 3. FIXED FOOTER STRIP (40px)
-        let (foot_border, foot_text, foot_color, action_btn) = if !self.core_installed {
+        enum FooterAction {
+            Update(&'static str),
+            ResetGameProfile,
+        }
+
+        let (foot_border, foot_dot, foot_text, foot_color, foot_action) = if !self.core_installed {
             (
                 srgba(0xF5, 0x9E, 0x0B, 0x45),
+                None,
                 "Требуется загрузка файлов".to_string(),
                 TEXT_PRIMARY,
-                Some("Скачать"),
+                Some(FooterAction::Update("Скачать")),
             )
         } else if let Some(app_upd) = &self.pending_app_update {
             let ver = app_upd
@@ -1443,18 +1788,38 @@ impl ZapretApp {
                 .trim_start_matches(['v', 'V']);
             (
                 BORDER_STRONG,
+                None,
                 format!("Доступна новая версия {ver}"),
                 TEXT_PRIMARY,
-                Some("Обновить"),
+                Some(FooterAction::Update("Обновить")),
             )
         } else if let Some(ver) = &self.available_core_ver {
             let clean = ver.trim_start_matches(['v', 'V']);
             (
                 BORDER_STRONG,
+                None,
                 format!("Доступно обновление {clean}"),
                 TEXT_PRIMARY,
-                Some("Обновить"),
+                Some(FooterAction::Update("Обновить")),
             )
+        } else if let Some(game) = self.active_game.as_ref().filter(|_| self.config.auto_game_profiles) {
+            if self.config.game_profiles.contains_key(&game.id) {
+                (
+                    srgba(0x22, 0xC5, 0x5E, 0x3A),
+                    Some(EMERALD),
+                    format!("Игра: {} · автопрофиль", game.display_name),
+                    TEXT_PRIMARY,
+                    Some(FooterAction::ResetGameProfile),
+                )
+            } else {
+                (
+                    BORDER_HAIRLINE,
+                    Some(TEXT_SECONDARY),
+                    format!("Игра: {} · выбор запомнится", game.display_name),
+                    TEXT_SECONDARY,
+                    None,
+                )
+            }
         } else {
             let auto = if self.config.auto_start_with_windows {
                 "Автозапуск вкл"
@@ -1472,7 +1837,7 @@ impl ZapretApp {
             } else {
                 TEXT_MUTED
             };
-            (BORDER_HAIRLINE, txt, col, None)
+            (BORDER_HAIRLINE, None, txt, col, None)
         };
 
         ui.painter().rect(
@@ -1486,15 +1851,20 @@ impl ZapretApp {
         let foot_inner = foot_rect.shrink2(Vec2::new(12.0, 0.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(foot_inner), |ui| {
             ui.horizontal_centered(|ui| {
-                let text_w = if action_btn.is_some() {
-                    (foot_inner.width() - 90.0).max(100.0)
-                } else {
-                    foot_inner.width()
+                let right_reserve = match &foot_action {
+                    Some(FooterAction::Update(_)) => 90.0,
+                    Some(FooterAction::ResetGameProfile) => 56.0,
+                    None => 0.0,
                 };
+                let text_w = (foot_inner.width() - right_reserve).max(100.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(text_w, foot_inner.height()),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        if let Some(dc) = foot_dot {
+                            let (dr, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), Sense::hover());
+                            ui.painter().circle_filled(Pos2::new(dr.left() + 3.0, dr.center().y), 3.0, dc);
+                        }
                         ui.add(
                             egui::Label::new(
                                 RichText::new(foot_text)
@@ -1505,14 +1875,24 @@ impl ZapretApp {
                         );
                     },
                 );
-                if let Some(btn_label) = action_btn {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(!self.is_updating, |ui| {
-                            if primary_pill_button(ui, btn_label, Vec2::new(82.0, 24.0), 11.0).clicked() {
-                                self.spawn_apply_update(ctx);
+                match foot_action {
+                    Some(FooterAction::Update(btn_label)) => {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_enabled_ui(!self.is_updating, |ui| {
+                                if primary_pill_button(ui, btn_label, Vec2::new(82.0, 24.0), 11.0).clicked() {
+                                    self.spawn_apply_update(ctx);
+                                }
+                            });
+                        });
+                    }
+                    Some(FooterAction::ResetGameProfile) => {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if subtle_pill_muted(ui, "Сброс", 10.5).clicked() {
+                                self.clear_active_game_profile(ctx);
                             }
                         });
-                    });
+                    }
+                    None => {}
                 }
             });
         });
@@ -1650,14 +2030,34 @@ impl ZapretApp {
                         ui,
                         row_w,
                         "Домены игр и Cloudflare",
-                        Some("WARDOGS, CF · античит в исключениях"),
+                        Some("WARDOGS, EOS, Photon, CF · античит искл."),
                         &mut self.config.wardogs_domains_enabled,
                     ) {
                         filters_changed = true;
                     }
 
-                    if filters_changed {
+                    let gp_count = self.config.game_profiles.len();
+                    let gp_sub = if gp_count > 0 {
+                        format!("Запомнено игр: {gp_count} · автопереключение")
+                    } else {
+                        "Запоминает стратегию для каждой игры".to_string()
+                    };
+                    if toggle_row(
+                        ui,
+                        row_w,
+                        "Автопрофиль по играм",
+                        Some(&gp_sub),
+                        &mut self.config.auto_game_profiles,
+                    ) {
                         self.save_config();
+                    }
+
+                    if filters_changed {
+                        if self.active_game.is_some() && self.config.auto_game_profiles {
+                            self.remember_current_for_active_game(None);
+                        } else {
+                            self.save_config();
+                        }
                         self.spawn_hot_reload_if_running(ctx);
                     }
 

@@ -134,6 +134,21 @@ impl YoutubeWsMode {
     ];
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct GameProfile {
+    pub display_name: String,
+    pub strategy: String,
+    pub game_filter: GameFilterMode,
+    pub ip_set: IpSetMode,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppConfig {
@@ -145,6 +160,7 @@ pub struct AppConfig {
     pub youtube_ws: YoutubeWsMode,
     pub wardogs_domains_enabled: bool,
     pub wardogs_exclude_anticheat: bool,
+    pub auto_game_profiles: bool,
     pub auto_start_with_windows: bool,
     pub auto_enable_on_startup: bool,
     pub unload_win_divert_on_stop: bool,
@@ -152,6 +168,7 @@ pub struct AppConfig {
     pub app_git_hub_repo: String,
     pub check_updates_on_startup: bool,
     pub strategy_scores: BTreeMap<String, StrategyScore>,
+    pub game_profiles: BTreeMap<String, GameProfile>,
 }
 
 impl Default for AppConfig {
@@ -165,6 +182,7 @@ impl Default for AppConfig {
             youtube_ws: YoutubeWsMode::WsDisorder,
             wardogs_domains_enabled: true,
             wardogs_exclude_anticheat: true,
+            auto_game_profiles: true,
             auto_start_with_windows: false,
             auto_enable_on_startup: true,
             unload_win_divert_on_stop: true,
@@ -172,6 +190,7 @@ impl Default for AppConfig {
             app_git_hub_repo: "SWAGamaz/zapret-tray".to_string(),
             check_updates_on_startup: true,
             strategy_scores: BTreeMap::new(),
+            game_profiles: BTreeMap::new(),
         }
     }
 }

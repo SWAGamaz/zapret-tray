@@ -6,6 +6,7 @@ mod diagnostics;
 mod dns;
 mod dot_matrix;
 mod engine;
+mod games;
 mod lists;
 mod strategy;
 mod tester;
@@ -244,11 +245,27 @@ fn run_cli_self_test() {
     lm.sync_for_config(&config::AppConfig::default());
     let user_gen_txt = std::fs::read_to_string(lm.user_general_path()).expect("read user general");
     assert!(user_gen_txt.contains("api.epicgames.dev"), "Missing api.epicgames.dev");
+    assert!(user_gen_txt.contains("ns.photonengine.io"), "Missing ns.photonengine.io");
     let base_excl_txt = std::fs::read_to_string(core_dir.join("lists\\list-exclude.txt")).expect("read base exclude");
     assert!(
         !base_excl_txt.lines().any(|l| l.trim().eq_ignore_ascii_case("epicgames.dev")),
         "epicgames.dev must be unexcluded when wardogs_domains_enabled=true"
     );
+
+    // Verify Win32 process matching for WARDOGS, Phasmophobia, R.E.P.O., and custom exe profiles
+    let empty_gp = std::collections::BTreeMap::new();
+    let g_phasmo = games::match_running_game(&["explorer.exe".into(), "phasmophobia.exe".into()], &empty_gp)
+        .expect("match Phasmophobia");
+    assert_eq!(g_phasmo.id, "phasmophobia");
+    assert_eq!(g_phasmo.backend, games::GameBackend::Photon);
+    let g_repo = games::match_running_game(&["repo.exe".into()], &empty_gp).expect("match R.E.P.O.");
+    assert_eq!(g_repo.id, "repo");
+    assert_eq!(g_repo.backend, games::GameBackend::Photon);
+    let g_wd = games::match_running_game(&["wardogs-win64-shipping.exe".into()], &empty_gp)
+        .expect("match WARDOGS");
+    assert_eq!(g_wd.id, "wardogs");
+    assert_eq!(g_wd.backend, games::GameBackend::EosCloudflare);
+    assert!(!games::list_running_exes().is_empty(), "Win32 process snapshot must return processes");
     for p in [
         lm.user_ipset_exclude_path(),
         lm.user_general_path(),
