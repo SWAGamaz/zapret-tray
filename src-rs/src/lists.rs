@@ -11,18 +11,34 @@ const WARDOGS_EXCLUDE_END: &str = "# --- WARDOGS ANTICHEAT EXCLUDE END ---";
 const IPSET_NONE_PLACEHOLDER: &str = "203.0.113.113/32";
 
 const WARDOGS_BYPASS_DOMAINS: &[&str] = &[
+    "api.epicgames.dev",
     "live.wardogs.bulkhead.pragmaengine.com",
     "pragmaengine.com",
     "firstlook.gg",
+    "wardogs.com",
+    "community.wardogs.com",
+    "bulkhead.com",
+    "team17.com",
     "cloudflare.com",
     "cloudflare.net",
+    "cloudflare.tv",
+    "cloudflare-dns.com",
+    "cloudflare-quic.com",
+    "cloudflare-gateway.com",
+    "cloudflare-esni.com",
     "workers.dev",
     "pages.dev",
     "one.one.one.one",
     "amazonaws.com",
     "s3.amazonaws.com",
     "awsstatic.com",
+    "signin.aws.amazon.com",
+    "console.aws.a2z.com",
+    "awsapps.com",
+    "sso.amazonaws.com",
 ];
+
+const EPIC_EXCLUDE_COMMENT: &str = "# epicgames.dev (unexcluded for api.epicgames.dev)";
 
 const WARDOGS_ANTICHEAT_EXCLUDE: &[&str] = &[
     "codefusion.technology",
@@ -128,7 +144,39 @@ impl ListManager {
             "domain.example.abc",
         );
 
+        // Flowseal's built-in list-exclude.txt includes "epicgames.dev", which overrides list-general-user.txt
+        // and blocks bypassing api.epicgames.dev (EOS / WARDOGS). Toggle it cleanly with wardogs_domains_enabled.
+        self.sync_base_exclude_epic_dev(config.wardogs_domains_enabled);
+
         self.sync_flowseal_flags(config);
+    }
+
+    fn sync_base_exclude_epic_dev(&self, allow_epic_dev_bypass: bool) {
+        let base_exclude = self.lists_dir().join("list-exclude.txt");
+        let Ok(raw) = fs::read_to_string(&base_exclude) else {
+            return;
+        };
+        let mut changed = false;
+        let mut out_lines: Vec<String> = Vec::new();
+
+        for line in raw.lines() {
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
+            if allow_epic_dev_bypass && trimmed.eq_ignore_ascii_case("epicgames.dev") {
+                out_lines.push(EPIC_EXCLUDE_COMMENT.to_string());
+                changed = true;
+            } else if !allow_epic_dev_bypass && trimmed == EPIC_EXCLUDE_COMMENT {
+                out_lines.push("epicgames.dev".to_string());
+                changed = true;
+            } else {
+                out_lines.push(line.trim_start_matches('\u{feff}').to_string());
+            }
+        }
+
+        if changed {
+            let mut out = out_lines.join("\n");
+            out.push('\n');
+            write_if_changed(&base_exclude, out.as_bytes());
+        }
     }
 
     fn apply_ipset_mode(&self, mode: IpSetMode) {

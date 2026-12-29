@@ -228,6 +228,13 @@ fn run_cli_self_test() {
 
     let lm = lists::ListManager::new(core_dir.clone());
     lm.sync_for_config(&config::AppConfig::default());
+    let user_gen_txt = std::fs::read_to_string(lm.user_general_path()).expect("read user general");
+    assert!(user_gen_txt.contains("api.epicgames.dev"), "Missing api.epicgames.dev");
+    let base_excl_txt = std::fs::read_to_string(core_dir.join("lists\\list-exclude.txt")).expect("read base exclude");
+    assert!(
+        !base_excl_txt.lines().any(|l| l.trim().eq_ignore_ascii_case("epicgames.dev")),
+        "epicgames.dev must be unexcluded when wardogs_domains_enabled=true"
+    );
     for p in [
         lm.user_ipset_exclude_path(),
         lm.user_general_path(),

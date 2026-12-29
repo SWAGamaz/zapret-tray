@@ -502,8 +502,14 @@ impl ZapretApp {
                 String::new()
             };
             let text = format!(
-                "Discord {}/{} · YouTube {}/{}{}",
-                res.discord_passed, res.discord_total, res.youtube_passed, res.youtube_total, ping
+                "DC {}/{} · YT {}/{} · CF/EOS {}/{}{}",
+                res.discord_passed,
+                res.discord_total,
+                res.youtube_passed,
+                res.youtube_total,
+                res.game_passed,
+                res.game_total,
+                ping
             );
             let _ = tx.send(BgMessage::ProbeFinished(text));
             ctx.request_repaint();
@@ -549,8 +555,11 @@ impl ZapretApp {
                     String::new()
                 };
                 let msg = format!(
-                    "Найдена: {} (DC {}/{}{})",
-                    w.name, res.discord_passed, res.discord_total, ping
+                    "Найдена: {} ({}/{}{})",
+                    w.name,
+                    res.total_score(),
+                    res.total_checks(),
+                    ping
                 );
                 let _ = tx.send(BgMessage::AutoPickFinished(Some(w.name), msg));
             } else {
