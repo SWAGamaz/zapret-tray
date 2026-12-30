@@ -266,6 +266,8 @@ fn run_cli_self_test() {
     let user_gen_txt = std::fs::read_to_string(lm.user_general_path()).expect("read user general");
     assert!(user_gen_txt.contains("api.epicgames.dev"), "Missing api.epicgames.dev");
     assert!(user_gen_txt.contains("ns.photonengine.io"), "Missing ns.photonengine.io");
+    assert!(user_gen_txt.contains("embark.games"), "Missing embark.games");
+    assert!(user_gen_txt.contains("roblox.com"), "Missing roblox.com");
     assert!(
         !user_gen_txt.lines().any(|l| l.trim().eq_ignore_ascii_case("vivox.com")),
         "vivox.com must be routed via dedicated Vivox Voice profile, not generic Domain TLS"
@@ -279,8 +281,9 @@ fn run_cli_self_test() {
         "epicgames.dev must be unexcluded when wardogs_domains_enabled=true"
     );
 
-    // Verify Win32 process matching for WARDOGS, Phasmophobia, R.E.P.O., and custom exe profiles
+    // Verify curated game catalog, backend routing, and Win32 process matching
     let empty_gp = std::collections::BTreeMap::new();
+    assert!(games::KNOWN_GAMES.len() >= 18, "Expected >= 18 built-in games");
     let g_phasmo = games::match_running_game(&["explorer.exe".into(), "phasmophobia.exe".into()], &empty_gp)
         .expect("match Phasmophobia");
     assert_eq!(g_phasmo.id, "phasmophobia");
@@ -291,7 +294,13 @@ fn run_cli_self_test() {
     let g_wd = games::match_running_game(&["wardogs-win64-shipping.exe".into()], &empty_gp)
         .expect("match WARDOGS");
     assert_eq!(g_wd.id, "wardogs");
-    assert_eq!(g_wd.backend, games::GameBackend::EosCloudflare);
+    assert_eq!(g_wd.backend, games::GameBackend::Wardogs);
+    let g_finals = games::find_game_by_id("the_finals", &empty_gp).expect("find THE FINALS");
+    assert_eq!(g_finals.backend, games::GameBackend::Embark);
+    let g_roblox = games::find_game_by_id("roblox", &empty_gp).expect("find Roblox");
+    assert_eq!(g_roblox.backend, games::GameBackend::Roblox);
+    assert_eq!(games::compact_strategy_tag("general (ALT4)"), "ALT4");
+    assert_eq!(games::compact_strategy_tag("general (AUTO-MIX)"), "Микс");
     assert!(!games::list_running_exes().is_empty(), "Win32 process snapshot must return processes");
     for p in [
         lm.user_ipset_exclude_path(),

@@ -22,8 +22,15 @@ const YOUTUBE_PROBES: &[(&str, usize)] = &[
 ];
 
 const GAME_CF_PROBES: &[(&str, usize)] = &[
-    ("https://api.epicgames.dev/", 0),
+    ("https://api.epicgames.dev/sdk/v1/default", 0),
     ("https://live.wardogs.bulkhead.pragmaengine.com/", 0),
+    ("https://speed.cloudflare.com/__down?bytes=32768", 24 * 1024),
+];
+
+const WARDOGS_PROBES: &[(&str, usize)] = &[
+    ("https://api.epicgames.dev/sdk/v1/default", 0),
+    ("https://live.wardogs.bulkhead.pragmaengine.com/", 0),
+    ("https://vivox.services.api.unity.com/", 0),
     ("https://speed.cloudflare.com/__down?bytes=32768", 24 * 1024),
 ];
 
@@ -33,10 +40,25 @@ const PHOTON_CF_PROBES: &[(&str, usize)] = &[
     ("https://speed.cloudflare.com/__down?bytes=32768", 24 * 1024),
 ];
 
+const EMBARK_PROBES: &[(&str, usize)] = &[
+    ("https://id.embark.games/", 0),
+    ("https://vivox.services.api.unity.com/", 0),
+    ("https://speed.cloudflare.com/__down?bytes=32768", 24 * 1024),
+];
+
+const ROBLOX_PROBES: &[(&str, usize)] = &[
+    ("https://apis.roblox.com/", 0),
+    ("https://www.roblox.com/", 0),
+    ("https://speed.cloudflare.com/__down?bytes=32768", 24 * 1024),
+];
+
 fn game_probes_for(backend: GameBackend) -> &'static [(&'static str, usize)] {
     match backend {
         GameBackend::EosCloudflare => GAME_CF_PROBES,
+        GameBackend::Wardogs => WARDOGS_PROBES,
         GameBackend::Photon => PHOTON_CF_PROBES,
+        GameBackend::Embark => EMBARK_PROBES,
+        GameBackend::Roblox => ROBLOX_PROBES,
     }
 }
 

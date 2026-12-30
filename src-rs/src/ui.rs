@@ -112,6 +112,7 @@ pub struct ZapretApp {
     shared_base_snapshot: Arc<Mutex<Option<BaseProfileSnapshot>>>,
     shared_busy: Arc<AtomicBool>,
     active_game: Option<DetectedGame>,
+    scan_target_game: Option<DetectedGame>,
     list_manager: ListManager,
     engine: ZapretEngine,
     updater: Arc<GitHubUpdater>,
@@ -309,6 +310,7 @@ impl ZapretApp {
             shared_base_snapshot,
             shared_busy,
             active_game: None,
+            scan_target_game: None,
             list_manager,
             engine,
             updater,
@@ -400,22 +402,50 @@ impl ZapretApp {
                 }
                 "game" => {
                     app.preview_force_active = true;
-                    app.active_game = Some(DetectedGame {
-                        id: "phasmophobia".to_string(),
-                        display_name: "Phasmophobia".to_string(),
-                        backend: GameBackend::Photon,
-                    });
+                    app.config.selected_game_id = Some("wardogs".to_string());
+                    app.config.selected_strategy = "general (ALT4)".to_string();
                     app.config.game_profiles.insert(
-                        "phasmophobia".to_string(),
+                        "wardogs".to_string(),
                         GameProfile {
-                            display_name: "Phasmophobia".to_string(),
+                            display_name: "WARDOGS".to_string(),
                             strategy: "general (ALT4)".to_string(),
                             game_filter: GameFilterMode::Udp,
                             ip_set: IpSetMode::Loaded,
                             enabled: true,
+                            strategy_scores: Default::default(),
                         },
                     );
-                    app.probe_text = "DC 3/3 · YT 2/2 · Photon 3/3 · 184 ms".to_string();
+                    app.probe_text = "DC 3/3 · YT 2/2 · WARDOGS 4/4 · 164 ms".to_string();
+                }
+                "games_popup" => {
+                    app.preview_force_active = true;
+                    app.config.selected_game_id = Some("wardogs".to_string());
+                    app.config.selected_strategy = "general (ALT4)".to_string();
+                    app.config.game_profiles.insert(
+                        "wardogs".to_string(),
+                        GameProfile {
+                            display_name: "WARDOGS".to_string(),
+                            strategy: "general (ALT4)".to_string(),
+                            game_filter: GameFilterMode::Udp,
+                            ip_set: IpSetMode::Loaded,
+                            enabled: true,
+                            strategy_scores: Default::default(),
+                        },
+                    );
+                    app.config.game_profiles.insert(
+                        "phasmophobia".to_string(),
+                        GameProfile {
+                            display_name: "Phasmophobia".to_string(),
+                            strategy: "general (ALT11)".to_string(),
+                            game_filter: GameFilterMode::Udp,
+                            ip_set: IpSetMode::Loaded,
+                            enabled: true,
+                            strategy_scores: Default::default(),
+                        },
+                    );
+                    app.probe_text = "DC 3/3 · YT 2/2 · WARDOGS 4/4 · 164 ms".to_string();
+                    cc.egui_ctx
+                        .memory_mut(|m| m.open_popup(Id::new("game_footer_combo").with("popup")));
                 }
                 "settings" => app.tab = ActiveTab::Settings,
                 "diag" => {
@@ -464,6 +494,10 @@ impl ZapretApp {
                     }
 
                     let cfg_snap = cfg_w.lock().unwrap().clone();
+                    if cfg_snap.selected_game_id.is_some() {
+                        current_game_id = None;
+                        continue;
+                    }
                     if !cfg_snap.auto_game_profiles {
                         if current_game_id.is_some() {
                             current_game_id = None;
@@ -632,8 +666,11 @@ impl ZapretApp {
 
     fn save_config(&self) {
         let mut to_disk = self.config.clone();
-        // While a game override is active, keep the user's desktop default strategy/filters on disk
-        if self.active_game.is_some() && self.config.auto_game_profiles {
+        // While an auto-detected (unpinned) game override is active, keep the user's desktop defaults on disk
+        if self.config.selected_game_id.is_none()
+            && self.active_game.is_some()
+            && self.config.auto_game_profiles
+        {
             if let Ok(g) = self.shared_base_snapshot.lock() {
                 if let Some(base) = g.as_ref() {
                     to_disk.selected_strategy = base.strategy.clone();
@@ -648,32 +685,152 @@ impl ZapretApp {
         }
     }
 
+    fn target_game(&self) -> Option<DetectedGame> {
+        if let Some(id) = self.config.selected_game_id.as_deref() {
+            if let Some(g) = games::find_game_by_id(id, &self.config.game_profiles) {
+                return Some(g);
+            }
+        }
+        if self.config.auto_game_profiles {
+            return self.active_game.clone();
+        }
+        None
+    }
+
     fn active_backend(&self) -> GameBackend {
-        self.active_game
-            .as_ref()
+        self.target_game()
             .map(|g| g.backend)
             .unwrap_or(GameBackend::EosCloudflare)
     }
 
-    fn remember_current_for_active_game(&mut self, enabled_override: Option<bool>) {
-        if !self.config.auto_game_profiles {
+    fn current_strategy_scores(&self) -> &std::collections::BTreeMap<String, StrategyScore> {
+        if let Some(game) = self.target_game() {
+            if let Some(prof) = self.config.game_profiles.get(&game.id) {
+                if !prof.strategy_scores.is_empty() {
+                    return &prof.strategy_scores;
+                }
+            }
+        }
+        &self.config.strategy_scores
+    }
+
+    fn select_target_game(&mut self, ctx: &egui::Context, next_id: Option<String>) {
+        if self.config.selected_game_id == next_id {
             return;
         }
-        let Some(game) = self.active_game.clone() else {
+        let is_running = matches!(
+            self.engine.snapshot().state,
+            EngineState::Running | EngineState::Starting
+        );
+
+        match next_id {
+            Some(id) => {
+                // Snapshot desktop defaults once when moving from Auto -> Pinned game
+                if self.config.selected_game_id.is_none() {
+                    let mut bg = self.shared_base_snapshot.lock().unwrap();
+                    if bg.is_none() {
+                        *bg = Some(BaseProfileSnapshot {
+                            strategy: self.config.selected_strategy.clone(),
+                            game_filter: self.config.game_filter,
+                            ip_set: self.config.ip_set,
+                            was_running: is_running,
+                        });
+                    }
+                }
+
+                self.config.selected_game_id = Some(id.clone());
+                let game_name = games::find_game_by_id(&id, &self.config.game_profiles)
+                    .map(|g| g.display_name)
+                    .unwrap_or_else(|| id.clone());
+
+                if let Some(prof) = self.config.game_profiles.get(&id).cloned() {
+                    let changed = !self.config.selected_strategy.eq_ignore_ascii_case(&prof.strategy)
+                        || self.config.game_filter != prof.game_filter
+                        || self.config.ip_set != prof.ip_set;
+                    self.config.selected_strategy = prof.strategy.clone();
+                    self.config.game_filter = prof.game_filter;
+                    self.config.ip_set = prof.ip_set;
+                    self.probe_text = format!(
+                        "{} · {}",
+                        game_name,
+                        games::compact_strategy_tag(&prof.strategy)
+                    );
+                    self.save_config();
+                    if !prof.enabled {
+                        if is_running {
+                            let eng = self.engine.clone();
+                            let unload = self.config.unload_win_divert_on_stop;
+                            let c = ctx.clone();
+                            std::thread::spawn(move || {
+                                eng.stop(unload);
+                                c.request_repaint();
+                            });
+                        }
+                    } else if changed && is_running {
+                        self.spawn_start_selected(ctx);
+                    }
+                } else {
+                    let (rec_gf, rec_ip) = games::recommended_filters_for(&id);
+                    let changed = self.config.game_filter != rec_gf || self.config.ip_set != rec_ip;
+                    self.config.game_filter = rec_gf;
+                    self.config.ip_set = rec_ip;
+                    self.probe_text = format!("{game_name} · нажмите «Подбор»");
+                    self.save_config();
+                    if changed && is_running {
+                        self.spawn_start_selected(ctx);
+                    }
+                }
+                self.engine.append_log(&format!("[профиль] Выбрана игра: {game_name}"));
+            }
+            None => {
+                self.config.selected_game_id = None;
+                let saved_base = self.shared_base_snapshot.lock().unwrap().take();
+                if let Some(base) = saved_base {
+                    let changed = !self.config.selected_strategy.eq_ignore_ascii_case(&base.strategy)
+                        || self.config.game_filter != base.game_filter
+                        || self.config.ip_set != base.ip_set;
+                    self.config.selected_strategy = base.strategy;
+                    self.config.game_filter = base.game_filter;
+                    self.config.ip_set = base.ip_set;
+                    self.save_config();
+                    if changed && is_running {
+                        self.spawn_start_selected(ctx);
+                    }
+                } else {
+                    self.save_config();
+                }
+                self.probe_text = format!("{} стратегии · Авто", self.strategies.len());
+                self.engine.append_log("[профиль] Режим: Авто (по запущенной игре)");
+            }
+        }
+    }
+
+    fn remember_current_for_active_game(&mut self, enabled_override: Option<bool>) {
+        let Some(game) = self.target_game() else {
             return;
         };
+        if self.config.selected_game_id.is_none() && !self.config.auto_game_profiles {
+            return;
+        }
         let is_on = enabled_override.unwrap_or_else(|| {
             matches!(
                 self.engine.snapshot().state,
                 EngineState::Running | EngineState::Starting | EngineState::Testing
             )
         });
+        let existing_scores = self
+            .config
+            .game_profiles
+            .get(&game.id)
+            .map(|p| p.strategy_scores.clone())
+            .unwrap_or_default();
         let prof = GameProfile {
             display_name: game.display_name.clone(),
             strategy: self.config.selected_strategy.clone(),
             game_filter: self.config.game_filter,
             ip_set: self.config.ip_set,
             enabled: is_on,
+            strategy_scores: existing_scores,
         };
         self.config.game_profiles.insert(game.id, prof);
         self.engine.append_log(&format!(
@@ -691,28 +848,33 @@ impl ZapretApp {
     }
 
     fn clear_active_game_profile(&mut self, ctx: &egui::Context) {
-        let Some(game) = self.active_game.clone() else {
+        let Some(game) = self.target_game() else {
             return;
         };
         self.config.game_profiles.remove(&game.id);
         let base_opt = self.shared_base_snapshot.lock().unwrap().clone();
-        if let Some(base) = base_opt {
-            self.config.selected_strategy = base.strategy;
-            self.config.game_filter = base.game_filter;
-            self.config.ip_set = base.ip_set;
-            self.save_config();
-            if base.was_running {
-                self.spawn_start_selected(ctx);
+        if self.config.selected_game_id.is_none() {
+            if let Some(base) = base_opt {
+                self.config.selected_strategy = base.strategy;
+                self.config.game_filter = base.game_filter;
+                self.config.ip_set = base.ip_set;
+                self.save_config();
+                if base.was_running {
+                    self.spawn_start_selected(ctx);
+                } else {
+                    let eng = self.engine.clone();
+                    let unload = self.config.unload_win_divert_on_stop;
+                    let c = ctx.clone();
+                    std::thread::spawn(move || {
+                        eng.stop(unload);
+                        c.request_repaint();
+                    });
+                }
             } else {
-                let eng = self.engine.clone();
-                let unload = self.config.unload_win_divert_on_stop;
-                let c = ctx.clone();
-                std::thread::spawn(move || {
-                    eng.stop(unload);
-                    c.request_repaint();
-                });
+                self.save_config();
             }
         } else {
+            self.probe_text = format!("{} · профиль сброшен", game.display_name);
             self.save_config();
         }
         self.engine.append_log(&format!(
@@ -786,7 +948,7 @@ impl ZapretApp {
         }
         let st = self.engine.snapshot().state;
         let next_on = !matches!(st, EngineState::Running | EngineState::Starting);
-        if self.active_game.is_some() && self.config.auto_game_profiles {
+        if self.target_game().is_some() {
             self.remember_current_for_active_game(Some(next_on));
         }
         let eng = self.engine.clone();
@@ -862,13 +1024,27 @@ impl ZapretApp {
         self.is_auto_picking = true;
         self.shared_busy.store(true, Ordering::Relaxed);
         self.auto_pick_cancel.store(false, Ordering::Relaxed);
-        let backend = self.active_backend();
-        self.auto_pick_status = match &self.active_game {
+        let target = self.target_game();
+        let backend = target
+            .as_ref()
+            .map(|g| g.backend)
+            .unwrap_or(GameBackend::EosCloudflare);
+        self.scan_target_game = target.clone();
+        self.auto_pick_status = match &target {
             Some(g) => format!("Подбор для {}…", g.display_name),
             None => "Полный тест стратегий…".to_string(),
         };
-        self.probe_text = "Проверка всех стратегий…".to_string();
-        self.config.strategy_scores.clear();
+        self.probe_text = match &target {
+            Some(g) => format!("Подбор для {}…", g.display_name),
+            None => "Проверка всех стратегий…".to_string(),
+        };
+        if let Some(g) = &target {
+            if let Some(prof) = self.config.game_profiles.get_mut(&g.id) {
+                prof.strategy_scores.clear();
+            }
+        } else {
+            self.config.strategy_scores.clear();
+        }
 
         let eng = self.engine.clone();
         let core_dir = self.core_dir.clone();
@@ -910,8 +1086,12 @@ impl ZapretApp {
                     format!("Авто-микс ({}/{}{})", res.total_score(), res.total_checks(), ping)
                 } else if summary.full_pass_count > 1 {
                     format!(
-                        "Рабочих 8/8: {} · {} ({} ms)",
-                        summary.full_pass_count, w.name, res.avg_latency_ms
+                        "Рабочих {}/{}: {} · {} ({} ms)",
+                        res.total_checks(),
+                        res.total_checks(),
+                        summary.full_pass_count,
+                        games::compact_strategy_tag(&w.name),
+                        res.avg_latency_ms
                     )
                 } else if summary.cancelled {
                     format!("Остановлено · лучшая: {} ({}/{})", w.name, res.total_score(), res.total_checks())
@@ -1105,12 +1285,44 @@ impl ZapretApp {
                     self.is_probing = false;
                     self.probe_text = text;
                     if let Some((name, sc)) = scored {
-                        self.config.strategy_scores.insert(name, sc);
+                        if let Some(g) = self.target_game() {
+                            let entry = self
+                                .config
+                                .game_profiles
+                                .entry(g.id)
+                                .or_insert_with(|| GameProfile {
+                                    display_name: g.display_name,
+                                    strategy: self.config.selected_strategy.clone(),
+                                    game_filter: self.config.game_filter,
+                                    ip_set: self.config.ip_set,
+                                    enabled: true,
+                                    strategy_scores: Default::default(),
+                                });
+                            entry.strategy_scores.insert(name, sc);
+                        } else {
+                            self.config.strategy_scores.insert(name, sc);
+                        }
                         self.save_config();
                     }
                 }
                 BgMessage::StrategyScored(name, sc) => {
-                    self.config.strategy_scores.insert(name, sc);
+                    if let Some(g) = self.scan_target_game.clone() {
+                        let entry = self
+                            .config
+                            .game_profiles
+                            .entry(g.id)
+                            .or_insert_with(|| GameProfile {
+                                display_name: g.display_name,
+                                strategy: self.config.selected_strategy.clone(),
+                                game_filter: self.config.game_filter,
+                                ip_set: self.config.ip_set,
+                                enabled: true,
+                                strategy_scores: Default::default(),
+                            });
+                        entry.strategy_scores.insert(name, sc);
+                    } else {
+                        self.config.strategy_scores.insert(name, sc);
+                    }
                 }
                 BgMessage::AutoPickProgress(name, idx, total) => {
                     self.auto_pick_status = format!("Тест {idx}/{total} · {name}");
@@ -1124,10 +1336,32 @@ impl ZapretApp {
                     if let Ok(mut g) = self.shared_strategies.lock() {
                         *g = self.strategies.clone();
                     }
+                    let scan_target = self.scan_target_game.take();
                     if let Some(w) = winner {
-                        self.config.selected_strategy = w;
-                        if self.active_game.is_some() && self.config.auto_game_profiles {
-                            self.remember_current_for_active_game(Some(true));
+                        self.config.selected_strategy = w.clone();
+                        if let Some(g) = scan_target {
+                            let existing_scores = self
+                                .config
+                                .game_profiles
+                                .get(&g.id)
+                                .map(|p| p.strategy_scores.clone())
+                                .unwrap_or_default();
+                            self.config.game_profiles.insert(
+                                g.id,
+                                GameProfile {
+                                    display_name: g.display_name.clone(),
+                                    strategy: w.clone(),
+                                    game_filter: self.config.game_filter,
+                                    ip_set: self.config.ip_set,
+                                    enabled: true,
+                                    strategy_scores: existing_scores,
+                                },
+                            );
+                            self.engine.append_log(&format!(
+                                "[профиль] Сохранено для {}: {}",
+                                g.display_name, w
+                            ));
+                            self.save_config();
                         } else {
                             self.save_config();
                         }
@@ -1667,9 +1901,8 @@ impl ZapretApp {
                 .map(|s| s.display_name)
                 .unwrap_or_else(|| "—".to_string());
 
-            let selected_dot = self
-                .config
-                .strategy_scores
+            let active_scores = self.current_strategy_scores().clone();
+            let selected_dot = active_scores
                 .get(&self.config.selected_strategy)
                 .map(score_dot_color);
 
@@ -1677,7 +1910,7 @@ impl ZapretApp {
             let mut ranked_items: Vec<(Option<StrategyScore>, StrategyInfo)> = self
                 .strategies
                 .iter()
-                .map(|s| (self.config.strategy_scores.get(&s.name).cloned(), s.clone()))
+                .map(|s| (active_scores.get(&s.name).cloned(), s.clone()))
                 .collect();
             ranked_items.sort_by(|(sa, ia), (sb, ib)| match (sa, sb) {
                 (Some(a), Some(b)) => b.rank_key().cmp(&a.rank_key()),
@@ -1713,7 +1946,7 @@ impl ZapretApp {
             ) {
                 if !next_name.eq_ignore_ascii_case(&self.config.selected_strategy) {
                     self.config.selected_strategy = next_name;
-                    if self.active_game.is_some() && self.config.auto_game_profiles {
+                    if self.target_game().is_some() {
                         self.remember_current_for_active_game(None);
                     } else {
                         self.save_config();
@@ -1766,136 +1999,215 @@ impl ZapretApp {
             });
         });
 
-        // 3. FIXED FOOTER STRIP (40px)
-        enum FooterAction {
-            Update(&'static str),
-            ResetGameProfile,
-        }
-
-        let (foot_border, foot_dot, foot_text, foot_color, foot_action) = if !self.core_installed {
-            (
+        // 3. FIXED FOOTER STRIP (40px): Update banner (when needed) OR Game Profile Selector
+        let urgent_update: Option<(Color32, String, &'static str)> = if !self.core_installed {
+            Some((
                 srgba(0xF5, 0x9E, 0x0B, 0x45),
-                None,
                 "Требуется загрузка файлов".to_string(),
-                TEXT_PRIMARY,
-                Some(FooterAction::Update("Скачать")),
-            )
+                "Скачать",
+            ))
         } else if let Some(app_upd) = &self.pending_app_update {
             let ver = app_upd
                 .latest_version
                 .as_deref()
                 .unwrap_or("")
                 .trim_start_matches(['v', 'V']);
-            (
+            Some((
                 BORDER_STRONG,
-                None,
                 format!("Доступна новая версия {ver}"),
-                TEXT_PRIMARY,
-                Some(FooterAction::Update("Обновить")),
-            )
+                "Обновить",
+            ))
         } else if let Some(ver) = &self.available_core_ver {
             let clean = ver.trim_start_matches(['v', 'V']);
-            (
+            Some((
                 BORDER_STRONG,
-                None,
                 format!("Доступно обновление {clean}"),
-                TEXT_PRIMARY,
-                Some(FooterAction::Update("Обновить")),
-            )
-        } else if let Some(game) = self.active_game.as_ref().filter(|_| self.config.auto_game_profiles) {
-            if self.config.game_profiles.contains_key(&game.id) {
-                (
-                    srgba(0x22, 0xC5, 0x5E, 0x3A),
-                    Some(EMERALD),
-                    format!("Игра: {} · автопрофиль", game.display_name),
-                    TEXT_PRIMARY,
-                    Some(FooterAction::ResetGameProfile),
-                )
-            } else {
-                (
-                    BORDER_HAIRLINE,
-                    Some(TEXT_SECONDARY),
-                    format!("Игра: {} · выбор запомнится", game.display_name),
-                    TEXT_SECONDARY,
-                    None,
-                )
-            }
+                "Обновить",
+            ))
         } else {
-            let auto = if self.config.auto_start_with_windows {
-                "Автозапуск вкл"
-            } else {
-                "Автозапуск выкл"
-            };
-            let txt = format!(
-                "{} · IPSet {} · {}",
-                self.config.game_filter.short_label(),
-                self.config.ip_set.short_label(),
-                auto
-            );
-            let col = if self.config.ip_set == IpSetMode::Any {
-                TERRACOTTA
-            } else {
-                TEXT_MUTED
-            };
-            (BORDER_HAIRLINE, None, txt, col, None)
+            None
         };
 
-        ui.painter().rect(
-            foot_rect,
-            CornerRadius::same(14),
-            BG_MODULE,
-            Stroke::new(1.0_f32, foot_border),
-            StrokeKind::Inside,
-        );
-
-        let foot_inner = foot_rect.shrink2(Vec2::new(12.0, 0.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(foot_inner), |ui| {
-            ui.horizontal_centered(|ui| {
-                let right_reserve = match &foot_action {
-                    Some(FooterAction::Update(_)) => 90.0,
-                    Some(FooterAction::ResetGameProfile) => 56.0,
-                    None => 0.0,
-                };
-                let text_w = (foot_inner.width() - right_reserve).max(100.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(text_w, foot_inner.height()),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        if let Some(dc) = foot_dot {
-                            let (dr, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), Sense::hover());
-                            ui.painter().circle_filled(Pos2::new(dr.left() + 3.0, dr.center().y), 3.0, dc);
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(foot_text)
-                                    .color(foot_color)
-                                    .font(regular(11.5)),
-                            )
-                            .truncate(),
-                        );
-                    },
-                );
-                match foot_action {
-                    Some(FooterAction::Update(btn_label)) => {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_enabled_ui(!self.is_updating, |ui| {
-                                if primary_pill_button(ui, btn_label, Vec2::new(82.0, 24.0), 11.0).clicked() {
-                                    self.spawn_apply_update(ctx);
-                                }
-                            });
-                        });
-                    }
-                    Some(FooterAction::ResetGameProfile) => {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if subtle_pill_muted(ui, "Сброс", 10.5).clicked() {
-                                self.clear_active_game_profile(ctx);
+        if let Some((foot_border, foot_text, btn_label)) = urgent_update {
+            ui.painter().rect(
+                foot_rect,
+                CornerRadius::same(14),
+                BG_MODULE,
+                Stroke::new(1.0_f32, foot_border),
+                StrokeKind::Inside,
+            );
+            let foot_inner = foot_rect.shrink2(Vec2::new(12.0, 0.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(foot_inner), |ui| {
+                ui.horizontal_centered(|ui| {
+                    let text_w = (foot_inner.width() - 90.0).max(100.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, foot_inner.height()),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(foot_text)
+                                        .color(TEXT_PRIMARY)
+                                        .font(regular(11.5)),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(!self.is_updating, |ui| {
+                            if primary_pill_button(ui, btn_label, Vec2::new(82.0, 24.0), 11.0).clicked() {
+                                self.spawn_apply_update(ctx);
                             }
                         });
-                    }
-                    None => {}
-                }
+                    });
+                });
             });
-        });
+        } else {
+            let target = self.target_game();
+            let is_pinned_game = self.config.selected_game_id.is_some();
+            let has_saved_prof = target
+                .as_ref()
+                .is_some_and(|g| self.config.game_profiles.contains_key(&g.id));
+
+            let foot_border = if has_saved_prof {
+                srgba(0x22, 0xC5, 0x5E, 0x3A)
+            } else {
+                BORDER_HAIRLINE
+            };
+
+            ui.painter().rect(
+                foot_rect,
+                CornerRadius::same(14),
+                BG_MODULE,
+                Stroke::new(1.0_f32, foot_border),
+                StrokeKind::Inside,
+            );
+
+            let (trigger_label, trigger_dot) = match (&target, is_pinned_game) {
+                (Some(g), true) => {
+                    let dot = if has_saved_prof { EMERALD } else { AMBER };
+                    (format!("Игра: {}", g.display_name), Some(dot))
+                }
+                (Some(g), false) => {
+                    let dot = if has_saved_prof { EMERALD } else { TEXT_SECONDARY };
+                    (format!("Авто · {}", g.display_name), Some(dot))
+                }
+                (None, _) => ("Профиль: Авто".to_string(), None),
+            };
+
+            // Build sorted game picker list: Auto first, then saved profiles (emerald dot), then catalog
+            let mut selectable = games::all_selectable_games(&self.config.game_profiles);
+            selectable.sort_by(|a, b| {
+                let sa = self.config.game_profiles.contains_key(&a.id);
+                let sb = self.config.game_profiles.contains_key(&b.id);
+                sb.cmp(&sa)
+            });
+
+            let mut game_items: Vec<ScoredComboItem> = Vec::with_capacity(selectable.len() + 1);
+            game_items.push(ScoredComboItem {
+                key: "__auto__".to_string(),
+                label: "Авто (по запущенной игре)".to_string(),
+                dot_color: None,
+                meta: Some("авто".to_string()),
+            });
+            for g in &selectable {
+                if let Some(prof) = self.config.game_profiles.get(&g.id) {
+                    let meta = if prof.enabled {
+                        games::compact_strategy_tag(&prof.strategy)
+                    } else {
+                        "выкл".to_string()
+                    };
+                    game_items.push(ScoredComboItem {
+                        key: g.id.clone(),
+                        label: g.display_name.clone(),
+                        dot_color: Some(if prof.enabled { EMERALD } else { TEXT_MUTED }),
+                        meta: Some(meta),
+                    });
+                } else {
+                    game_items.push(ScoredComboItem {
+                        key: g.id.clone(),
+                        label: g.display_name.clone(),
+                        dot_color: None,
+                        meta: Some(g.backend.hint_label().to_string()),
+                    });
+                }
+            }
+
+            let selected_game_key = self
+                .config
+                .selected_game_id
+                .as_deref()
+                .unwrap_or("__auto__");
+
+            let right_w = if is_pinned_game {
+                54.0
+            } else if has_saved_prof {
+                58.0
+            } else {
+                84.0
+            };
+
+            let foot_inner = foot_rect.shrink2(Vec2::new(6.0, 5.0));
+            let combo_rect = Rect::from_min_size(
+                foot_inner.min,
+                Vec2::new((foot_inner.width() - right_w - 6.0).max(160.0), foot_inner.height()),
+            );
+            let right_rect = Rect::from_min_max(
+                Pos2::new(combo_rect.right() + 6.0, foot_inner.top()),
+                foot_inner.max,
+            );
+
+            let game_combo_enabled = self.core_installed && !self.is_auto_picking && !self.is_updating;
+            if let Some(picked) = obsidian_game_combo_upward(
+                ui,
+                Id::new("game_footer_combo"),
+                combo_rect,
+                foot_rect.left() + 12.0,
+                &trigger_label,
+                selected_game_key,
+                trigger_dot,
+                &game_items,
+                game_combo_enabled,
+            ) {
+                let next = if picked == "__auto__" {
+                    None
+                } else {
+                    Some(picked)
+                };
+                self.select_target_game(ctx, next);
+            }
+
+            ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if is_pinned_game {
+                        if subtle_pill_muted(ui, "Авто", 10.5).clicked() && game_combo_enabled {
+                            self.select_target_game(ctx, None);
+                        }
+                    } else if has_saved_prof {
+                        if subtle_pill_muted(ui, "Сброс", 10.5).clicked() && game_combo_enabled {
+                            self.clear_active_game_profile(ctx);
+                        }
+                    } else {
+                        let status = format!(
+                            "{} · {}",
+                            self.config.game_filter.short_label(),
+                            self.config.ip_set.short_label()
+                        );
+                        let col = if self.config.ip_set == IpSetMode::Any {
+                            TERRACOTTA
+                        } else {
+                            TEXT_MUTED
+                        };
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(status).color(col).font(regular(10.5)))
+                                .truncate(),
+                        );
+                    }
+                });
+            });
+        }
     }
 
     fn render_tab_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2052,8 +2364,30 @@ impl ZapretApp {
                         self.save_config();
                     }
 
+                    if gp_count > 0 {
+                        let (rr, _) = ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::hover());
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(rr), |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Сохранённые профили игр ({gp_count})"))
+                                        .color(TEXT_MUTED)
+                                        .font(regular(10.5)),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if subtle_pill_muted(ui, "Сбросить", 10.5).clicked() {
+                                        self.config.game_profiles.clear();
+                                        self.config.selected_game_id = None;
+                                        self.save_config();
+                                        self.engine.append_log("[автопрофиль] Все профили игр сброшены.");
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(6.0);
+                    }
+
                     if filters_changed {
-                        if self.active_game.is_some() && self.config.auto_game_profiles {
+                        if self.target_game().is_some() {
                             self.remember_current_for_active_game(None);
                         } else {
                             self.save_config();
@@ -2640,6 +2974,217 @@ fn obsidian_strategy_combo(
                                             ),
                                             galley,
                                             TEXT_MUTED,
+                                        );
+                                        right_limit = (ir.right() - 14.0 - meta_w).max(left_x + 40.0);
+                                    }
+
+                                    let clip = Rect::from_min_max(
+                                        Pos2::new(left_x, ir.top()),
+                                        Pos2::new(right_limit, ir.bottom()),
+                                    );
+                                    ui.painter().with_clip_rect(clip).text(
+                                        Pos2::new(left_x, ir.center().y),
+                                        Align2::LEFT_CENTER,
+                                        &item.label,
+                                        regular(11.8),
+                                        if is_sel { Color32::WHITE } else { TEXT_PRIMARY },
+                                    );
+
+                                    if r.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if r.clicked() {
+                                        picked = Some(item.key.clone());
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        if ui.input(|i| i.pointer.any_pressed()) {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                if !rect.contains(pos) && !area_resp.response.rect.contains(pos) {
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            }
+        }
+    }
+
+    picked
+}
+
+/// Compact upward-opening matte-obsidian selector for per-game profiles inside the 40px footer.
+#[allow(clippy::too_many_arguments)]
+fn obsidian_game_combo_upward(
+    ui: &mut egui::Ui,
+    id: Id,
+    rect: Rect,
+    popup_left: f32,
+    selected_label: &str,
+    selected_key: &str,
+    selected_dot: Option<Color32>,
+    items: &[ScoredComboItem],
+    enabled: bool,
+) -> Option<String> {
+    let popup_id = id.with("popup");
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+
+    if enabled && resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+
+    let alpha = if enabled { 1.0 } else { 0.45 };
+    let fade = |c: Color32| c.gamma_multiply(alpha);
+
+    let bg = if is_open || (enabled && resp.hovered()) {
+        BG_CHAMBER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let border = if is_open {
+        srgba(0xFF, 0xFF, 0xFF, 0x36)
+    } else if enabled && resp.hovered() {
+        BORDER_HAIRLINE
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    let painter = ui.painter();
+    if bg != Color32::TRANSPARENT || border != Color32::TRANSPARENT {
+        painter.rect(
+            rect,
+            CornerRadius::same(10),
+            fade(bg),
+            Stroke::new(1.0_f32, fade(border)),
+            StrokeKind::Inside,
+        );
+    }
+
+    let mut text_left = rect.left() + 8.0;
+    if let Some(dc) = selected_dot {
+        painter.circle_filled(Pos2::new(rect.left() + 10.0, rect.center().y), 3.0, fade(dc));
+        text_left = rect.left() + 19.0;
+    }
+
+    let text_col = if selected_dot.is_some() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    let text_clip = Rect::from_min_max(
+        Pos2::new(text_left, rect.top()),
+        Pos2::new(rect.right() - 22.0, rect.bottom()),
+    );
+    painter.with_clip_rect(text_clip).text(
+        Pos2::new(text_clip.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        selected_label,
+        regular(11.5),
+        fade(text_col),
+    );
+
+    // Subtle upward chevron ▴ (indicates menu opens cleanly upward inside fixed window)
+    let cx = rect.right() - 12.0;
+    let cy = rect.center().y;
+    painter.add(Shape::convex_polygon(
+        vec![
+            Pos2::new(cx - 3.5, cy + 1.8),
+            Pos2::new(cx + 3.5, cy + 1.8),
+            Pos2::new(cx, cy - 2.2),
+        ],
+        fade(TEXT_MUTED),
+        Stroke::NONE,
+    ));
+
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let mut picked: Option<String> = None;
+    if is_open && enabled {
+        let popup_w = 312.0f32;
+        let max_scroll_h = 186.0f32;
+        let popup_total_h = max_scroll_h + 12.0;
+        let popup_pos = Pos2::new(popup_left, (rect.top() - popup_total_h - 6.0).max(52.0));
+
+        let area_resp = egui::Area::new(popup_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(popup_pos)
+            .show(ui.ctx(), |ui| {
+                Frame::NONE
+                    .fill(BG_MODULE)
+                    .stroke(Stroke::new(1.0_f32, srgba(0xFF, 0xFF, 0xFF, 0x2C)))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(4, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(popup_w - 8.0);
+                        ui.set_max_width(popup_w - 8.0);
+                        ScrollArea::vertical()
+                            .max_height(max_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for (idx, item) in items.iter().enumerate() {
+                                    if idx == 1 {
+                                        let (hr, _) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), 5.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().line_segment(
+                                            [
+                                                Pos2::new(hr.left() + 8.0, hr.center().y),
+                                                Pos2::new(hr.right() - 8.0, hr.center().y),
+                                            ],
+                                            Stroke::new(1.0_f32, BORDER_HAIRLINE),
+                                        );
+                                    }
+
+                                    let is_sel = item.key.eq_ignore_ascii_case(selected_key);
+                                    let (ir, r) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 27.0),
+                                        Sense::click(),
+                                    );
+                                    let row_bg = if r.hovered() {
+                                        Color32::from_rgb(0x2A, 0x2A, 0x2D)
+                                    } else if is_sel {
+                                        Color32::from_rgb(0x24, 0x24, 0x27)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    ui.painter().rect_filled(ir, CornerRadius::same(8), row_bg);
+
+                                    let mut left_x = ir.left() + 9.0;
+                                    if let Some(dc) = item.dot_color {
+                                        ui.painter().circle_filled(
+                                            Pos2::new(ir.left() + 11.0, ir.center().y),
+                                            2.8,
+                                            dc,
+                                        );
+                                        left_x = ir.left() + 21.0;
+                                    }
+
+                                    let mut right_limit = ir.right() - 8.0;
+                                    if let Some(meta) = &item.meta {
+                                        let meta_col = if item.dot_color == Some(EMERALD) {
+                                            TEXT_SECONDARY
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        let galley = ui.painter().layout_no_wrap(
+                                            meta.clone(),
+                                            regular(10.5),
+                                            meta_col,
+                                        );
+                                        let meta_w = galley.size().x;
+                                        ui.painter().galley(
+                                            Pos2::new(
+                                                ir.right() - 8.0 - meta_w,
+                                                ir.center().y - galley.size().y * 0.5,
+                                            ),
+                                            galley,
+                                            meta_col,
                                         );
                                         right_limit = (ir.right() - 14.0 - meta_w).max(left_x + 40.0);
                                     }

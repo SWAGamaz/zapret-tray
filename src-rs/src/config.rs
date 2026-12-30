@@ -143,6 +143,8 @@ pub struct GameProfile {
     pub ip_set: IpSetMode,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub strategy_scores: BTreeMap<String, StrategyScore>,
 }
 
 fn default_true() -> bool {
@@ -161,6 +163,7 @@ pub struct AppConfig {
     pub wardogs_domains_enabled: bool,
     pub wardogs_exclude_anticheat: bool,
     pub auto_game_profiles: bool,
+    pub selected_game_id: Option<String>,
     pub auto_start_with_windows: bool,
     pub auto_enable_on_startup: bool,
     pub unload_win_divert_on_stop: bool,
@@ -183,6 +186,7 @@ impl Default for AppConfig {
             wardogs_domains_enabled: true,
             wardogs_exclude_anticheat: true,
             auto_game_profiles: true,
+            selected_game_id: None,
             auto_start_with_windows: false,
             auto_enable_on_startup: true,
             unload_win_divert_on_stop: true,
