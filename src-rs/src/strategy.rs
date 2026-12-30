@@ -133,7 +133,101 @@ pub fn build_arguments(bat_path: &Path, config: &AppConfig) -> Result<String, St
         ));
     }
 
+    if config.wardogs_domains_enabled {
+        inject_vivox_voice_profiles(&mut parts, core_dir, &gf_tcp, &gf_udp);
+    }
+
     Ok(parts.join(" "))
+}
+
+/// Injects dedicated ALT10-style (non-split `tcp_ts=-600000` + `ACTIVE_GAME:repeats=12`) profiles
+/// for Vivox in-game voice chat (WARDOGS, THE FINALS, PUBG, etc.) right BEFORE the strategy's
+/// generic profiles so `multisplit`-based strategies (like ALT4/ALT11) never break Vivox voice.
+fn inject_vivox_voice_profiles(
+    parts: &mut Vec<String>,
+    core_dir: &Path,
+    gf_tcp: &str,
+    gf_udp: &str,
+) {
+    let has_template_i = parts
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("--template=i"));
+    if !has_template_i {
+        return;
+    }
+
+    let has_vivox_ipset = core_dir.join("lists").join("ipset-vivox.txt").is_file();
+
+    // 1. Vivox QUIC (UDP 443) — pure fake without udplen
+    if !parts.iter().any(|p| p.eq_ignore_ascii_case("--name=\"Vivox Quic\"")) {
+        if let Some(pos) = parts
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case("--name=\"Domain Quic\""))
+        {
+            parts.insert(
+                pos,
+                "--name=\"Vivox Quic\" --filter-udp=443 --hostlist-domains=vivox.com,services.api.unity.com --import=i --payload=quic_initial --lua-desync=fake:blob=quic_google:repeats=6 --new".to_string(),
+            );
+        }
+    }
+
+    // 2. Vivox TLS/HTTPS signaling (TCP 80, 443, 8443) — exact ALT10 rule (no multisplit!)
+    if !parts.iter().any(|p| p.eq_ignore_ascii_case("--name=\"Vivox Voice\"")) {
+        if let Some(pos) = parts
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case("--name=\"Domain TLS\""))
+        {
+            let mut block = String::from(
+                "--name=\"Vivox Voice\" --filter-tcp=80,443,8443 --hostlist-domains=vivox.com,services.api.unity.com --import=i --payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_ts=-600000:repeats=6 --lua-desync=fake:blob=tls_4pda:tcp_ts=-600000:repeats=6 --payload=http_req --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6 --new",
+            );
+            if has_vivox_ipset {
+                block.push_str(
+                    " --name=\"Vivox IP TLS\" --filter-tcp=80,443,8443 --ipset=\"..\\lists\\ipset-vivox.txt\" --import=i --payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_ts=-600000:repeats=6 --lua-desync=fake:blob=tls_4pda:tcp_ts=-600000:repeats=6 --payload=http_req --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6 --new",
+                );
+            }
+            parts.insert(pos, block);
+        }
+    }
+
+    // 3. Vivox SIP/control TCP (when GameFilter TCP is enabled) — ALT10 non-split rule
+    if has_vivox_ipset
+        && gf_tcp != "12"
+        && !parts
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("--name=\"Vivox SIP TCP\""))
+    {
+        if let Some(pos) = parts
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case("--name=\"GameFilter TCP\""))
+        {
+            parts.insert(
+                pos,
+                format!(
+                    "--name=\"Vivox SIP TCP\" --filter-tcp={gf_tcp} --ipset=\"..\\lists\\ipset-vivox.txt\" --import=i --out-range=-n3 --payload=tls_client_hello --lua-desync=fake:blob=stun:tcp_ts=-600000:repeats=6 --lua-desync=fake:blob=tls_4pda:tcp_ts=-600000:repeats=6 --payload=http_req --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=6 --payload=unknown --lua-desync=fake:blob=stun:tcp_ts=-600000:repeats=6:payload=all --lua-desync=fake:blob=tls_4pda:tcp_ts=-600000:repeats=6:payload=all --new"
+                ),
+            );
+        }
+    }
+
+    // 4. Vivox RTP/STUN UDP media (when GameFilter UDP is enabled) — ALT10 repeats=12 across all Vivox V5 subnets
+    if has_vivox_ipset
+        && gf_udp != "12"
+        && !parts
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("--name=\"Vivox UDP\""))
+    {
+        if let Some(pos) = parts
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case("--name=\"GameFilter UDP\""))
+        {
+            parts.insert(
+                pos,
+                format!(
+                    "--name=\"Vivox UDP\" --filter-udp={gf_udp} --ipset=\"..\\lists\\ipset-vivox.txt\" --import=i --out-range=-n2 --payload=all --lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all --new"
+                ),
+            );
+        }
+    }
 }
 
 pub fn is_valid_port_range(input: &str) -> bool {

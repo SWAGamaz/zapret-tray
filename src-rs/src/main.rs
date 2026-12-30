@@ -209,6 +209,9 @@ fn run_cli_self_test() {
     let strategies = strategy::discover_strategies(&core_dir);
     assert_eq!(strategies.len(), 24, "Expected 24 strategies");
 
+    let lm = lists::ListManager::new(core_dir.clone());
+    lm.sync_for_config(&config::AppConfig::default());
+
     let mut combos = 0usize;
     for s in &strategies {
         for yt in config::YoutubeWsMode::ALL {
@@ -223,29 +226,53 @@ fn run_cli_self_test() {
                 assert!(cmd.contains("wssize-compensate.lua"), "Missing v2.0.0 lua");
                 assert!(cmd.contains("wssize_compensate"), "Missing v2.0.0 fn");
             }
+            // Verify ALT10-style Vivox voice profiles are injected BEFORE Domain TLS / GameFilter UDP
+            let vivox_pos = cmd.find("--name=\"Vivox Voice\"").expect("Missing Vivox Voice profile");
+            let dom_tls_pos = cmd.find("--name=\"Domain TLS\"").expect("Missing Domain TLS profile");
+            assert!(vivox_pos < dom_tls_pos, "Vivox Voice must precede Domain TLS in {}", s.name);
+            assert!(cmd.contains("--name=\"Vivox IP TLS\""), "Missing Vivox IP TLS in {}", s.name);
+            assert!(cmd.contains("--name=\"Vivox Quic\""), "Missing Vivox Quic in {}", s.name);
+            assert!(cmd.contains("--name=\"Vivox UDP\""), "Missing Vivox UDP in {}", s.name);
             combos += 1;
         }
     }
 
+    // Verify disabling game preset omits Vivox injection cleanly
+    let s_alt4 = strategies.iter().find(|s| s.name == "general (ALT4)").expect("ALT4");
+    let cmd_no_preset = strategy::build_arguments(
+        &s_alt4.file_path,
+        &config::AppConfig {
+            wardogs_domains_enabled: false,
+            ..Default::default()
+        },
+    )
+    .expect("parse ALT4 without preset");
+    assert!(!cmd_no_preset.contains("Vivox Voice"), "Vivox should be off when preset disabled");
+
     // Verify dynamic hybrid Auto-Mix synthesis (including conflicting zero4 blob names!)
     let s_alt13 = strategies.iter().find(|s| s.name == "general (ALT13)").expect("ALT13");
-    let s_alt4 = strategies.iter().find(|s| s.name == "general (ALT4)").expect("ALT4");
     let s_fta3 = strategies.iter().find(|s| s.name == "general (FAKE TLS AUTO ALT3)").expect("FTA3");
     let s_alt11 = strategies.iter().find(|s| s.name == "general (ALT11)").expect("ALT11");
     for (yt_s, net_s) in [(s_alt13, s_alt4), (s_fta3, s_alt11)] {
         let mix = strategy::synthesize_auto_mix(&core_dir, yt_s, net_s).expect("synthesize auto-mix");
         let cmd = strategy::build_arguments(&mix.file_path, &config::AppConfig::default()).expect("parse auto-mix");
         assert!(cmd.contains("--name=\"Youtube\""), "auto-mix missing Youtube profile");
+        assert!(cmd.contains("--name=\"Vivox Voice\""), "auto-mix missing Vivox Voice profile");
         assert!(cmd.contains("--name=\"Domain TLS\""), "auto-mix missing Domain TLS profile");
         assert!(!cmd.contains("%GameFilter"), "unexpanded var in auto-mix");
     }
     strategy::remove_auto_mix(&core_dir);
 
-    let lm = lists::ListManager::new(core_dir.clone());
-    lm.sync_for_config(&config::AppConfig::default());
     let user_gen_txt = std::fs::read_to_string(lm.user_general_path()).expect("read user general");
     assert!(user_gen_txt.contains("api.epicgames.dev"), "Missing api.epicgames.dev");
     assert!(user_gen_txt.contains("ns.photonengine.io"), "Missing ns.photonengine.io");
+    assert!(
+        !user_gen_txt.lines().any(|l| l.trim().eq_ignore_ascii_case("vivox.com")),
+        "vivox.com must be routed via dedicated Vivox Voice profile, not generic Domain TLS"
+    );
+    let vivox_ipset = std::fs::read_to_string(lm.ipset_vivox_path()).expect("read ipset-vivox");
+    assert!(vivox_ipset.contains("85.236.96.0/21"), "Missing Vivox subnet 85.236.96.0/21");
+    assert!(vivox_ipset.contains("85.236.104.0/23"), "Missing Vivox subnet 85.236.104.0/23");
     let base_excl_txt = std::fs::read_to_string(core_dir.join("lists\\list-exclude.txt")).expect("read base exclude");
     assert!(
         !base_excl_txt.lines().any(|l| l.trim().eq_ignore_ascii_case("epicgames.dev")),
@@ -271,6 +298,7 @@ fn run_cli_self_test() {
         lm.user_general_path(),
         lm.user_exclude_path(),
         lm.ipset_all_path(),
+        lm.ipset_vivox_path(),
     ] {
         let bytes = std::fs::read(&p).expect("read list");
         assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "BOM in {:?}", p);

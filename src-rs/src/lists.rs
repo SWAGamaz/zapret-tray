@@ -24,7 +24,6 @@ const WARDOGS_BYPASS_DOMAINS: &[&str] = &[
     "photonengine.com",
     "exitgamescloud.com",
     "exitgames.com",
-    "vivox.com",
     "cloudflare.com",
     "cloudflare.net",
     "cloudflare.tv",
@@ -42,6 +41,23 @@ const WARDOGS_BYPASS_DOMAINS: &[&str] = &[
     "console.aws.a2z.com",
     "awsapps.com",
     "sso.amazonaws.com",
+];
+
+// Official Unity/Vivox V5 voice subnets (WARDOGS, PUBG, THE FINALS, Valorant, etc.)
+// Handled by dedicated ALT10-style non-split Vivox profiles in strategy.rs so voice works on ANY strategy.
+const VIVOX_SUBNETS: &[&str] = &[
+    "85.236.96.0/21",
+    "85.236.104.0/23",
+    "188.42.95.0/24",
+    "188.42.147.0/24",
+    "63.251.140.0/24",
+    "69.251.124.0/23",
+    "70.42.8.0/24",
+    "70.42.198.0/23",
+    "74.201.102.0/23",
+    "74.201.106.0/23",
+    "74.201.105.108/30",
+    "216.52.53.0/24",
 ];
 
 const EPIC_EXCLUDE_COMMENT: &str = "# epicgames.dev (unexcluded for api.epicgames.dev)";
@@ -94,6 +110,10 @@ impl ListManager {
 
     pub fn ipset_backup_path(&self) -> PathBuf {
         self.lists_dir().join("ipset-all.txt.backup")
+    }
+
+    pub fn ipset_vivox_path(&self) -> PathBuf {
+        self.lists_dir().join("ipset-vivox.txt")
     }
 
     pub fn ensure_base_user_lists(&self) {
@@ -153,6 +173,11 @@ impl ListManager {
         // Flowseal's built-in list-exclude.txt includes "epicgames.dev", which overrides list-general-user.txt
         // and blocks bypassing api.epicgames.dev (EOS / WARDOGS). Toggle it cleanly with wardogs_domains_enabled.
         self.sync_base_exclude_epic_dev(config.wardogs_domains_enabled);
+
+        // Dedicated BOM-free Vivox V5 IP list for in-game voice (WARDOGS, etc.)
+        let mut vivox_txt = VIVOX_SUBNETS.join("\n");
+        vivox_txt.push('\n');
+        write_if_changed(&self.ipset_vivox_path(), vivox_txt.as_bytes());
 
         self.sync_flowseal_flags(config);
     }

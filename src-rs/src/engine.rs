@@ -303,11 +303,12 @@ impl ZapretEngine {
             None,
         );
         self.append_log(&format!(
-            "Запуск стратегии: {} [GF={}, IPSet={}, YTWS={}]",
+            "Запуск стратегии: {} [GF={}, IPSet={}, YTWS={}{}]",
             strat.name,
             cfg.game_filter.short_label(),
             cfg.ip_set.short_label(),
-            cfg.youtube_ws.service_key()
+            cfg.youtube_ws.service_key(),
+            if cfg.wardogs_domains_enabled { ", Vivox" } else { "" }
         ));
 
         // 1. Sync BOM-free lists & flags, build exact arguments from strategy + service.bat
